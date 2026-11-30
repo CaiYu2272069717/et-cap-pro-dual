@@ -432,19 +432,39 @@ void testEyeModelIdentityMismatchClearsModelGeometry() {
   }
 }
 
-void testSessionPathDoesNotReuseExistingTimestamp() {
+void testCalibrationAndRecordingPathsAreSiblings() {
   QTemporaryDir directory;
   require(directory.isValid(), "temporary directory must be valid");
   const QDateTime timestamp = QDateTime::fromString(QStringLiteral("20260728-120000-123"),
-                                                      QStringLiteral("yyyyMMdd-HHmmss-zzz"));
+                                                    QStringLiteral("yyyyMMdd-HHmmss-zzz"));
   const std::filesystem::path root(directory.path().toStdWString());
-  const std::filesystem::path first = etcap::makeUniqueRecordingSessionPath(root, timestamp);
-  require(!first.empty() && std::filesystem::is_directory(first),
-          "first recording session directory must be atomically claimed");
-  const std::filesystem::path second = etcap::makeUniqueRecordingSessionPath(root, timestamp);
-  require(!second.empty() && std::filesystem::is_directory(second) && second != first &&
-              second.filename().wstring().find(L"-001") != std::wstring::npos,
-          "a same-millisecond restart must use a collision-free session directory");
+  const auto claim = [&](etcap::SessionOutputKind kind) {
+    return etcap::makeUniqueSessionOutputPath(root, QStringLiteral("lite"), timestamp, kind);
+  };
+  const auto calibration = claim(etcap::SessionOutputKind::Calibration);
+  const auto recording = claim(etcap::SessionOutputKind::Recording);
+  require(calibration == root / L"lite-260728-120000-0123-c" &&
+              std::filesystem::is_directory(calibration),
+          "calibration directory must be created directly under the output root with a -c suffix");
+  require(recording == root / L"lite-260728-120000-0123-r" &&
+              std::filesystem::is_directory(recording),
+          "recording directory must be a sibling with a -r suffix");
+  require(!std::filesystem::exists(root / L"calibration"),
+          "a new calibration must not create a wrapper directory");
+
+  const auto oldCalibration = root / L"calibration" / L"20260728-120000-screen_nine";
+  const auto oldRecording = root / L"20260728-120000-123";
+  std::filesystem::create_directories(oldCalibration);
+  std::filesystem::create_directory(oldRecording);
+  const auto nextCalibration = claim(etcap::SessionOutputKind::Calibration);
+  const auto nextRecording = claim(etcap::SessionOutputKind::Recording);
+  require(nextCalibration == root / L"lite-260728-120000-0124-c" &&
+              std::filesystem::is_directory(nextCalibration) &&
+              nextRecording == root / L"lite-260728-120000-0124-r" &&
+              std::filesystem::is_directory(nextRecording),
+          "same-millisecond collisions must claim new slots and keep the final kind suffix");
+  require(std::filesystem::is_directory(oldCalibration) && std::filesystem::is_directory(oldRecording),
+          "claiming new sessions must leave existing layouts in place");
 }
 
 } // namespace
@@ -457,7 +477,7 @@ int main() {
   testUnavailableBinocularTimingStaysEmpty();
   testValidityFlagsRequireFiniteValues();
   testEyeModelIdentityMismatchClearsModelGeometry();
-  testSessionPathDoesNotReuseExistingTimestamp();
+  testCalibrationAndRecordingPathsAreSiblings();
   std::cout << "recording analysis writer tests passed\n";
   return 0;
 }

@@ -555,6 +555,7 @@ if(Qt6_FOUND AND OpenCV_FOUND)
       target_compile_options(et_qt_overlay_tests PRIVATE /W4 /permissive- /utf-8)
     endif()
     add_test(NAME et_qt_overlay_tests COMMAND et_qt_overlay_tests)
+    add_test(NAME hardware_kit_selection_tests COMMAND et_qt_overlay_tests --hardware-kit-selection)
 
     add_executable(dialog_theme_tests
       src/dialog_theme_tests.cpp

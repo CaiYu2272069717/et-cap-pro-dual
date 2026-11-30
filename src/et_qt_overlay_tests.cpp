@@ -19,6 +19,7 @@
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 
 namespace {
@@ -594,6 +595,46 @@ void testAutomaticCameraSelectionReportsMatchedPhysicalDevice() {
           "automatic selection display must honor devices excluded by another assigned role");
 }
 
+void testAutomaticHardwareKitSelection() {
+  using etcap::HardwareKit;
+  const etcap::CameraDeviceInfo v2Scene{"", "", 0x0BDE, 0xB740, 1, 1};
+  const etcap::CameraDeviceInfo v2Left{"", "", 0x0BDE, 0xC0A1, 1, 2};
+  const etcap::CameraDeviceInfo v2Right{"", "", 0x0BDE, 0xC0A2, 1, 3};
+  const etcap::CameraDeviceInfo v1Scene{"", "", 0x0EDC, 0x2B10, 1, 4};
+  const etcap::CameraDeviceInfo v1Eye{"", "", 0x0BDE, 0x8076, 1, 5};
+  const etcap::CameraDeviceInfo liteScene{"", "", 0x10BB, 0x2B08, 1, 6};
+  const etcap::CameraDeviceInfo liteEye1{"", "same", 0x0C45, 0x6366, 1, 7, "lite-eye-1"};
+  const etcap::CameraDeviceInfo liteEye2{"", "same", 0x0C45, 0x6366, 1, 8, "lite-eye-2"};
+  const etcap::CameraDeviceInfo webcam{"USB Camera", "", 0x174F, 0x246A, 1, 9};
+  const auto detect = [](const std::vector<etcap::CameraDeviceInfo> &devices,
+                         HardwareKit connected = HardwareKit::Unknown, bool binocular = true) {
+    return etcap::autoSelectHardwareKit(devices, connected, binocular);
+  };
+  require(detect({}) == HardwareKit::Unknown && detect({webcam}) == HardwareKit::Unknown,
+          "do not connect when no supported glasses are detected");
+  require(detect({v2Scene, v2Right, v1Eye, liteEye1}) == HardwareKit::Unknown,
+          "do not pair cameras from incomplete and incompatible kits");
+  require(detect({liteScene, liteEye1, liteEye1}) == HardwareKit::Unknown,
+          "duplicate enumeration is not a second Lite eye camera");
+  require(detect({v2Scene, v2Left}, HardwareKit::Unknown, false) == HardwareKit::OneToThreePro &&
+              detect({liteScene, liteEye1}, HardwareKit::Unknown, false) == HardwareKit::ThreeUsbLite,
+          "honor the explicit monocular preference for binocular kits");
+  require(detect({liteEye2, webcam, liteScene, liteEye1}) == HardwareKit::ThreeUsbLite,
+          "detect Lite using two different eye device paths regardless of serial or enumeration order");
+  require(detect({v1Eye, v1Scene, v2Scene, v2Left, liteScene, liteEye1, liteEye2}) ==
+              HardwareKit::ProV1,
+          "an incomplete Pro V2 kit must not take priority over a complete Pro V1");
+  const std::vector<etcap::CameraDeviceInfo> all{
+      liteEye1, v1Scene, v2Left, liteEye2, liteScene, v2Right, v1Eye, v2Scene};
+  require(detect(all) == HardwareKit::OneToThreePro,
+          "prefer Pro V2 when all three complete kits are available on startup");
+  require(detect(all, HardwareKit::ThreeUsbLite) == HardwareKit::ThreeUsbLite &&
+              detect(all, HardwareKit::ProV1) == HardwareKit::ProV1,
+          "newly attached hardware must not preempt a still-connected kit");
+  require(detect({v1Eye, v1Scene}, HardwareKit::OneToThreePro) == HardwareKit::ProV1,
+          "select another ready kit after the active kit has been unplugged");
+}
+
 void testCameraStreamProfilePolicy() {
   const etcap::CameraStreamProfile profile{640, 480, 30, 30, false};
   require(etcap::cameraStreamProfileValid(profile),
@@ -698,8 +739,12 @@ void testRecordingSequenceResetInvalidatesReconnectSpanningSessions() {
 
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
   try {
+    if (argc == 2 && std::string_view(argv[1]) == "--hardware-kit-selection") {
+      testAutomaticHardwareKitSelection();
+      return 0;
+    }
     testFilledMarkerDoesNotLeakBrushState();
     testHighVisibilityGazeMarkerIsRedAndPreservesPainterState();
     testOrganicGazeTrailUsesReferenceAdaptiveFilterAndWindow();
@@ -723,6 +768,7 @@ int main() {
     testCameraSelectionTargetsExactPhysicalDevice();
     testBinocularAutomaticSelectionUsesDistinctMatchIndices();
     testAutomaticCameraSelectionReportsMatchedPhysicalDevice();
+    testAutomaticHardwareKitSelection();
     testCameraStreamProfilePolicy();
     testConnectionBannerIdentifiesMissingCameras();
     testCameraOperationsRequireBothLiveStreams();

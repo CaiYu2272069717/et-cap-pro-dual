@@ -121,7 +121,8 @@ std::vector<etcap::CameraDeviceInfo> enumerateDirectShowCameraDevices() {
             });
   int address = 1;
   for (const auto &dev : nativeDevices) {
-    if (!etcap::isKnownGlassesDevice(dev.vid, dev.pid)) {
+    if (!etcap::isKnownGlassesDevice(dev.vid, dev.pid) || dev.devicePath.empty() ||
+        (!result.empty() && result.back().dshowDevicePath == dev.devicePath)) {
       continue;
     }
     etcap::CameraDeviceInfo info;
@@ -192,8 +193,8 @@ CameraSpec scene1080pCameraSpec() {
   CameraSpec spec;
   spec.label = "Scene";
   spec.product = "USB Camera";
-  spec.vid = etcap::kLegacySceneCameraVid;
-  spec.pid = etcap::kLegacySceneCameraPid;
+  spec.vid = etcap::kLiteSceneCameraVid;
+  spec.pid = etcap::kLiteSceneCameraPid;
   spec.width = 1920;
   spec.height = 1080;
   spec.descriptorFps = 30;
@@ -905,6 +906,7 @@ CameraCapture::MatchedDevice CameraCapture::findUvcDevice(uvc_context_t *context
     info.bus = static_cast<int>(uvc_get_bus_number(devices[index]));
     info.address = static_cast<int>(uvc_get_device_address(devices[index]));
     info.backend = etcap::CaptureBackend::LibUvc;
+    info.hardwareKit = etcap::classifyHardwareKit(descriptor->idVendor, descriptor->idProduct);
     uvc_free_device_descriptor(descriptor);
     if (etcap::cameraDeviceMatchesSpec(info, spec_)) {
       candidates.push_back(Candidate{devices[index], std::move(info)});

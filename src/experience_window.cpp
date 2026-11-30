@@ -1428,7 +1428,11 @@ public:
               active_, demoMode_, cameraConfigurationLocked())) {
         return;
       }
-      beginBackgroundDriverScan(false);
+      if (cameraDevicesInjectedForTest_ || driverDevicesInjectedForTest_) {
+        beginBackgroundDriverScan(false);
+      } else {
+        beginBackgroundDeviceRefresh(false);
+      }
     });
     QString movies = QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
     if (movies.isEmpty()) {
@@ -2357,8 +2361,9 @@ private:
   void loadDeviceSettings() {
     const std::unique_ptr<QSettings> settings = applicationSettings();
     developerMode_ = settings->value(QString::fromLatin1(kDeveloperModeSetting), false).toBool();
-    binocularMode_ =
+    preferredBinocularMode_ =
         settings->value(QString::fromLatin1(kBinocularModeSetting), kDefaultBinocularMode).toBool();
+    binocularMode_ = preferredBinocularMode_;
     eyeChannelsSwapped_ =
         settings->value(QString::fromLatin1(kEyeChannelsSwappedSetting),
                         etcap::kLiteDefaultEyeChannelsSwapped).toBool();
@@ -2461,10 +2466,13 @@ private:
     cameraProfilesByDeviceKey_ = std::move(refreshedProfiles);
   }
 
-  void setDriverDevices(std::vector<etcap::CameraDriverDeviceInfo> devices) {
+  void setDriverDevices(std::vector<etcap::CameraDriverDeviceInfo> devices,
+                        bool observeConnection = true) {
     const QString retainedKey = selectedDriverDeviceKey_;
     driverDevices_ = std::move(devices);
-    observeEyeChannelHardwareConnection();
+    if (observeConnection) {
+      observeEyeChannelHardwareConnection();
+    }
 
     QSet<QString> connectedKeys;
     for (const etcap::CameraDriverDeviceInfo &device : driverDevices_) {
@@ -2632,7 +2640,8 @@ private:
   }
 
   void beginBackgroundDeviceRefresh(bool manualRefresh) {
-    if (!active_ || demoMode_ || deviceRefreshFuture_.valid()) {
+    if (!active_ || demoMode_ || cameraConfigurationLocked() ||
+        deviceRefreshFuture_.valid() || driverScanFuture_.valid()) {
       return;
     }
     if (manualRefresh) {
@@ -2652,8 +2661,9 @@ private:
     deviceRefreshWasManual_ = manualRefresh;
     const bool useNativeDirectShow =
         etcap::preferNativeDirectShowCapture() && !driverDevicesInjectedForTest_;
-    actionFeedback_ = manualRefresh ? QStringLiteral("正在重新检测设备…")
-                                    : QStringLiteral("正在检测设备…");
+    if (manualRefresh) {
+      actionFeedback_ = QStringLiteral("正在重新检测设备…");
+    }
     deviceRefreshFuture_ = std::async(std::launch::async, [useNativeDirectShow] {
       CameraDeviceRefreshResult result;
       try {
@@ -2788,43 +2798,65 @@ private:
       beginBackgroundDeviceRefresh(false);
       return;
     }
+    // Recording/calibration may have started while enumeration was in flight.
+    if (cameraConfigurationLocked()) {
+      return;
+    }
     if (!result.driverScanComplete || !result.error.isEmpty()) {
-      stopCapturePipelineForDriverSafety(
-          result.error.isEmpty()
-              ? QStringLiteral("设备检测未完成，软件将自动重试")
-              : QStringLiteral("设备检测失败，软件将自动重试"));
+      if (!capturePipelineStarted_) {
+        actionFeedback_ = QStringLiteral("设备检测失败，软件将自动重试");
+      }
       return;
     }
 
-    const bool hasSupportedCamera =
-        !result.driverDevices.empty() || !result.cameraDevices.empty();
-    const bool recoveryRequiresManualRefresh =
-        driverInstallAwaitingRefresh_ || streamsPausedForDriverInstall_ ||
-        captureBlockedByDriverMismatch_;
-    setDriverDevices(std::move(result.driverDevices));
     setCameraDevicesFromDiscovery(std::move(result.cameraDevices));
-    autoDetectHardwareKitIfUnpinned();
-    applyCameraConfiguration(false);
-    observeEyeChannelHardwareConnection();
+    setDriverDevices(std::move(result.driverDevices), false);
     if (result.libuvcAccessBlocked) {
       stopCapturePipelineForDriverSafety(
           QStringLiteral("相机驱动不兼容，请按提示安装驱动"));
       maybeGuideCameraDriverInstall(manualRefresh, false);
       return;
     }
-    if (recoveryRequiresManualRefresh && !hasSupportedCamera) {
-      actionFeedback_ =
-          QStringLiteral("等待相机重新连接，软件将自动检测");
+
+    const auto kit = hardwareKitPinnedByUser_ || cameraDevicesInjectedForTest_
+        ? activeHardwareKit_
+        : etcap::autoSelectHardwareKit(cameraDevices_,
+              capturePipelineStarted_ ? activeHardwareKit_ : etcap::HardwareKit::Unknown,
+              preferredBinocularMode_);
+    if (kit == etcap::HardwareKit::Unknown ||
+        (cameraDevices_.empty() && !cameraDevicesInjectedForTest_)) {
+      if (capturePipelineStarted_) {
+        stopNearEyeProcessor();
+        stopAllCameraStreams();
+        capturePipelineStarted_ = false;
+        clearCameraReadiness();
+        deactivateMappingForNewWearer();
+        observeEyeChannelHardwareConnection();
+      }
+      actionFeedback_ = QStringLiteral("等待设备连接，请插好同一套眼镜的所有摄像头");
       return;
     }
 
     driverInstallAwaitingRefresh_ = false;
     streamsPausedForDriverInstall_ = false;
     captureBlockedByDriverMismatch_ = false;
-    startCapturePipeline();
-    actionFeedback_ = manualRefresh
-                          ? QStringLiteral("设备已重新检测，正在恢复预览…")
-                          : QStringLiteral("设备已连接，正在启动预览…");
+    if (kit != activeHardwareKit_) {
+      stopNearEyeProcessor();
+      stopAllCameraStreams();
+      capturePipelineStarted_ = false;
+      setHardwareKitConfiguration(kit, liteHighFps_);
+    } else if (capturePipelineStarted_ && cameraBindingsStillPresent()) {
+      // Never restart active cameras just because another kit or webcam appeared.
+      return;
+    }
+
+    applyCameraConfiguration(true);
+    observeEyeChannelHardwareConnection();
+    if (!capturePipelineStarted_) {
+      startCapturePipeline();
+      actionFeedback_ = QStringLiteral("已识别 %1，正在启动预览…")
+                            .arg(QString::fromLatin1(etcap::hardwareKitDisplayName(kit)));
+    }
   }
 
   void beginBackgroundDriverScan(bool guideAfterScan) {
@@ -2863,7 +2895,8 @@ private:
     }
     const bool guideAfterScan = driverGuidanceAfterBackgroundScan_;
     driverGuidanceAfterBackgroundScan_ = false;
-    if (!active_ || driverScanFutureGeneration_ != driverScanGeneration_) {
+    if (!active_ || cameraConfigurationLocked() ||
+        driverScanFutureGeneration_ != driverScanGeneration_) {
       return;
     }
     if (!result.complete) {
@@ -3099,39 +3132,32 @@ private:
     update();
   }
 
-  void autoDetectHardwareKitIfUnpinned() {
-    if (hardwareKitPinnedByUser_ || cameraDevicesInjectedForTest_ || cameraDevices_.empty()) {
-      return;
-    }
-    bool hasProV2Scene = false;
-    bool hasProV2Eye = false;
-    bool hasProV1Scene = false;
-    bool hasProV1Eye = false;
-    bool hasLiteScene = false;
-    bool hasLiteEye = false;
-    for (const etcap::CameraDeviceInfo &dev : cameraDevices_) {
-      if (dev.vid == etcap::kProSceneCameraVid && dev.pid == etcap::kProSceneCameraPid) {
-        hasProV2Scene = true;
-      } else if (dev.vid == etcap::kProEyeCameraVid &&
-                 (dev.pid == etcap::kProIr1CameraPid || dev.pid == etcap::kProIr2CameraPid)) {
-        hasProV2Eye = true;
-      } else if (dev.vid == etcap::kProV1SceneCameraVid && dev.pid == etcap::kProV1SceneCameraPid) {
-        hasProV1Scene = true;
-      } else if (dev.vid == etcap::kProV1EyeCameraVid && dev.pid == etcap::kProV1EyeCameraPid) {
-        hasProV1Eye = true;
-      } else if (dev.vid == etcap::kLiteSceneCameraVid && dev.pid == etcap::kLiteSceneCameraPid) {
-        hasLiteScene = true;
-      } else if (dev.vid == etcap::kLiteEyeCameraVid && dev.pid == etcap::kLiteEyeCameraPid) {
-        hasLiteEye = true;
-      }
-    }
-    if (hasProV2Scene && hasProV2Eye) {
-      activeHardwareKit_ = etcap::HardwareKit::OneToThreePro;
-    } else if (hasProV1Scene && hasProV1Eye) {
-      activeHardwareKit_ = etcap::HardwareKit::ProV1;
-      binocularMode_ = false;
-    } else if (hasLiteScene || hasLiteEye) {
-      activeHardwareKit_ = etcap::HardwareKit::ThreeUsbLite;
+  [[nodiscard]] bool cameraBindingsStillPresent() const {
+    const auto present = [this](const CameraCapture &camera) {
+      if (!camera.enabled()) return true;
+      const CameraSpec &spec = camera.spec();
+      if (spec.dshowDevicePath.empty() && (spec.bus == 0 || spec.address == 0)) return false;
+      return std::any_of(cameraDevices_.begin(), cameraDevices_.end(), [&spec](const auto &device) {
+        return device.backend == spec.backend && etcap::cameraDeviceMatchesSpec(device, spec);
+      });
+    };
+    return present(scene_) && present(eye_) && present(rightEye_);
+  }
+
+  void setHardwareKitConfiguration(etcap::HardwareKit kit, bool liteHighFps) {
+    const bool changedKit = activeHardwareKit_ != kit;
+    activeHardwareKit_ = kit;
+    liteHighFps_ = liteHighFps;
+    binocularMode_ = kit != etcap::HardwareKit::ProV1 && preferredBinocularMode_;
+    sceneCameraKey_.clear();
+    sceneCameraProfileKey_.clear();
+    leftEyeCameraKey_.clear();
+    leftEyeCameraProfileKey_.clear();
+    rightEyeCameraKey_.clear();
+    rightEyeCameraProfileKey_.clear();
+    if (changedKit) {
+      eyeChannelHardwareObservationInitialized_ = false;
+      initializeEyeChannelAutoAssignmentSession();
     }
   }
 
@@ -3141,26 +3167,20 @@ private:
       update();
       return;
     }
-    hardwareKitPinnedByUser_ = true;
-    const etcap::HardwareKit previousKit = activeHardwareKit_;
-    activeHardwareKit_ = kit;
-    liteHighFps_ = (kit == etcap::HardwareKit::ThreeUsbLite) && liteHighFps;
-    if (kit == etcap::HardwareKit::ProV1) {
-      binocularMode_ = false;
-    } else if (previousKit == etcap::HardwareKit::ProV1) {
-      binocularMode_ = kDefaultBinocularMode;
+    if (kit == etcap::HardwareKit::Unknown) {
+      hardwareKitPinnedByUser_ = false;
+      beginBackgroundDeviceRefresh(false);
+      actionFeedback_ = QStringLiteral("已开启套件自动识别");
+      refreshStatus();
+      update();
+      return;
     }
-    sceneCameraKey_.clear();
-    sceneCameraProfileKey_.clear();
-    leftEyeCameraKey_.clear();
-    leftEyeCameraProfileKey_.clear();
-    rightEyeCameraKey_.clear();
-    rightEyeCameraProfileKey_.clear();
-
+    hardwareKitPinnedByUser_ = true;
     const bool wasStarted = capturePipelineStarted_;
     stopNearEyeProcessor();
     stopAllCameraStreams();
     capturePipelineStarted_ = false;
+    setHardwareKitConfiguration(kit, liteHighFps);
     applyCameraConfiguration(false);
     observeEyeChannelHardwareConnection();
     if (wasStarted && active_ && !demoMode_ && !streamsPausedForDriverInstall_ &&
@@ -3198,7 +3218,14 @@ private:
             role == CameraRole::RightEye, eyeChannelsSwapped_);
       }
     }
-    const QString key = cameraSelectionKey(role);
+    QString key = cameraSelectionKey(role);
+    if (!hardwareKitPinnedByUser_ && !developerMode_ && !cameraDevicesInjectedForTest_ &&
+        !key.isEmpty()) {
+      const auto *storedDevice = etcap::cameraDeviceForKey(cameraDevices_, key);
+      if (storedDevice == nullptr || storedDevice->hardwareKit != activeHardwareKit_) {
+        key.clear();
+      }
+    }
     if (key.isEmpty()) {
       const std::array<std::pair<CameraRole, QString>, 3> selections = {{
           {CameraRole::Scene, sceneCameraKey_}, {CameraRole::LeftEye, leftEyeCameraKey_},
@@ -3216,10 +3243,20 @@ private:
           binocularMode_ && role == CameraRole::RightEye && !leftEyeCameraKey_.isEmpty()) {
         preset.matchIndex = 0;
       }
-      if (const etcap::CameraDeviceInfo *matched =
-              etcap::cameraDeviceForSpec(cameraDevices_, preset)) {
+      const auto *matched = etcap::cameraDeviceForSpec(cameraDevices_, preset);
+      if (matched == nullptr && !binocularMode_ && role == CameraRole::LeftEye &&
+          activeHardwareKit_ == etcap::HardwareKit::ThreeUsbLite) {
+        preset.matchIndex = 0;
+        matched = etcap::cameraDeviceForSpec(cameraDevices_, preset);
+      }
+      if (matched != nullptr) {
         preset.dshowDevicePath = matched->dshowDevicePath;
         preset.backend = matched->backend;
+        if (matched->backend == etcap::CaptureBackend::LibUvc) {
+          preset.bus = matched->bus;
+          preset.address = matched->address;
+          preset.matchIndex = 0;
+        }
         if (matched->hardwareKit != etcap::HardwareKit::Unknown) {
           preset.hardwareKit = matched->hardwareKit;
         }
@@ -3309,8 +3346,8 @@ private:
     clearCameraReadiness();
 
     if (restartStreams && active_ && !demoMode_ && capturePipelineStarted_ &&
-        !deviceRefreshFuture_.valid() && !streamsPausedForDriverInstall_ &&
-        !driverInstallAwaitingRefresh_ && !captureBlockedByDriverMismatch_) {
+        !streamsPausedForDriverInstall_ && !driverInstallAwaitingRefresh_ &&
+        !captureBlockedByDriverMismatch_) {
       if (activeHardwareKit_ == etcap::HardwareKit::OneToThreePro) {
         startAllCameraStreams();
       } else {
@@ -3344,7 +3381,7 @@ private:
                     etcap::cameraSelectionConflicts(rightEyeCameraKey_, leftEyeCameraKey_))) {
       persistCameraSelection(CameraRole::RightEye, {});
     }
-    binocularMode_ = enabled;
+    preferredBinocularMode_ = binocularMode_ = enabled;
     if (!settingsPersistenceDisabledForTest_) {
       applicationSettings()->setValue(QString::fromLatin1(kBinocularModeSetting), binocularMode_);
     }
@@ -3532,6 +3569,13 @@ private:
   }
 
   void populateKitSelectionActions(QMenu *menu) {
+    QAction *autoAction = menu->addAction(QStringLiteral("套件：自动识别"));
+    autoAction->setCheckable(true);
+    autoAction->setChecked(!hardwareKitPinnedByUser_);
+    connect(autoAction, &QAction::triggered, this, [this] {
+      selectHardwareKit(etcap::HardwareKit::Unknown, liteHighFps_);
+    });
+
     QAction *proV2Action = menu->addAction(QStringLiteral("套件：Pro V2 (0BDE · 双目 240fps)"));
     proV2Action->setCheckable(true);
     proV2Action->setChecked(activeHardwareKit_ == etcap::HardwareKit::OneToThreePro);
@@ -5224,10 +5268,8 @@ private:
       return;
     }
     const std::filesystem::path output =
-        std::filesystem::path(outputRoot_.toStdWString()) / L"calibration" /
-        (QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss-")) +
-         calibrationOutputModeName()).toStdWString();
-    if (!etcap::writeNinePointCalibrationResult(
+        createSessionOutputDirectory(etcap::SessionOutputKind::Calibration);
+    if (output.empty() || !etcap::writeNinePointCalibrationResult(
             output, calibrationOutputModeName(), calibrationSamples_, calibrationComparison_,
             binocularMode_ ? &binocularGazeModel_ : nullptr, &error)) {
       failCalibration(QStringLiteral("无法保存校准结果，请检查保存位置后重试"));
@@ -6574,6 +6616,29 @@ private:
     showRecordingWearerConfirmation();
   }
 
+  [[nodiscard]] std::filesystem::path createSessionOutputDirectory(
+      etcap::SessionOutputKind kind) const {
+    const auto leftModel =
+        eye_.enabled() ? eye_.spec().cameraModel : etcap::CameraModel::Unknown;
+    const auto rightModel =
+        rightEye_.enabled() ? rightEye_.spec().cameraModel : etcap::CameraModel::Unknown;
+    const bool hasLiteEye =
+        leftModel == etcap::CameraModel::LiteEye30 || rightModel == etcap::CameraModel::LiteEye30;
+    const bool hasProEye =
+        leftModel == etcap::CameraModel::ProEye240 || rightModel == etcap::CameraModel::ProEye240;
+    auto model = scene_.spec().cameraModel;
+    if (hasLiteEye) {
+      model = etcap::CameraModel::LiteEye30;
+    } else if (hasProEye) {
+      model = etcap::CameraModel::ProEye240;
+    }
+    const QString prefix = hasLiteEye && hasProEye
+                               ? QStringLiteral("lite-pro")
+                               : QString::fromLatin1(etcap::cameraModelOutputPrefix(model));
+    return etcap::makeUniqueSessionOutputPath(std::filesystem::path(outputRoot_.toStdWString()),
+                                             prefix, QDateTime::currentDateTime(), kind);
+  }
+
   [[nodiscard]] bool startRecording() {
     cancelRecordingWearerConfirmation();
     if (recordingStartFailureForTest_) {
@@ -6589,8 +6654,7 @@ private:
       return true;
     }
     const std::filesystem::path session =
-        etcap::makeUniqueRecordingSessionPath(std::filesystem::path(outputRoot_.toStdWString()),
-                                              QDateTime::currentDateTime());
+        createSessionOutputDirectory(etcap::SessionOutputKind::Recording);
     if (session.empty()) {
       actionFeedback_ = QStringLiteral("无法创建录像文件夹，请检查保存位置后重试");
       return false;
@@ -7089,6 +7153,7 @@ private:
   bool showEyeOverlay_ = true;
   bool showEyePreview_ = true;
   bool developerMode_ = false;
+  bool preferredBinocularMode_ = kDefaultBinocularMode;
   bool binocularMode_ = kDefaultBinocularMode;
   const BinocularMappingMethod binocularMappingMethod_ = kDefaultBinocularMappingMethod;
   bool eyeChannelsSwapped_ = etcap::kLiteDefaultEyeChannelsSwapped;

@@ -16,6 +16,48 @@ namespace etcap {
 
 inline constexpr bool kLiteDefaultEyeChannelsSwapped = true;
 
+// Match the expected USB topology, not camera names or the order Windows enumerates them.
+// An already selected, still complete kit takes precedence over newly attached kits.
+inline HardwareKit autoSelectHardwareKit(const std::vector<CameraDeviceInfo> &devices,
+                                        HardwareKit connectedKit, bool binocular) {
+  const auto has = [&devices](int vid, int pid) {
+    return std::any_of(devices.begin(), devices.end(), [vid, pid](const auto &device) {
+      return device.vid == vid && device.pid == pid;
+    });
+  };
+  const CameraDeviceInfo *firstLiteEye = nullptr;
+  bool hasSecondLiteEye = false;
+  for (const auto &device : devices) {
+    if (device.vid != kLiteEyeCameraVid || device.pid != kLiteEyeCameraPid) {
+      continue;
+    }
+    if (firstLiteEye == nullptr) {
+      firstLiteEye = &device;
+    } else if (device.dshowDevicePath != firstLiteEye->dshowDevicePath ||
+               (device.dshowDevicePath.empty() &&
+                std::tie(device.bus, device.address) !=
+                    std::tie(firstLiteEye->bus, firstLiteEye->address))) {
+      hasSecondLiteEye = true;
+    }
+  }
+  const bool proV2Ready = has(kProSceneCameraVid, kProSceneCameraPid) &&
+                          has(kProEyeCameraVid, kProIr1CameraPid) &&
+                          (!binocular || has(kProEyeCameraVid, kProIr2CameraPid));
+  const bool proV1Ready = has(kProV1SceneCameraVid, kProV1SceneCameraPid) &&
+                          has(kProV1EyeCameraVid, kProV1EyeCameraPid);
+  const bool liteReady = has(kLiteSceneCameraVid, kLiteSceneCameraPid) &&
+                         firstLiteEye != nullptr && (!binocular || hasSecondLiteEye);
+  if ((connectedKit == HardwareKit::OneToThreePro && proV2Ready) ||
+      (connectedKit == HardwareKit::ProV1 && proV1Ready) ||
+      (connectedKit == HardwareKit::ThreeUsbLite && liteReady)) {
+    return connectedKit;
+  }
+  if (proV2Ready) return HardwareKit::OneToThreePro;
+  if (proV1Ready) return HardwareKit::ProV1;
+  if (liteReady) return HardwareKit::ThreeUsbLite;
+  return HardwareKit::Unknown;
+}
+
 inline int automaticEyeCameraMatchIndex(bool rightEye, bool channelsSwapped = false) {
   const int normalIndex = rightEye ? 1 : 0;
   return channelsSwapped ? 1 - normalIndex : normalIndex;

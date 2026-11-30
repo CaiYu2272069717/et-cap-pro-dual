@@ -32,9 +32,11 @@ UVC start that produces no frames, or a later frame stall, triggers a bounded fu
 error instead of an indefinite `Detecting...` state. Main-window close, application quit, and destruction share one
 ordered, idempotent shutdown path that joins DNN and capture threads before their owning objects are destroyed.
 
-Recording and calibration directory names use the enumerated eye model prefix before the timestamp:
-`lite-YYMMDD-HHMMSS...` or `pro-YYMMDD-HHMMSS...`. Mixed Lite/Pro eye sessions use `lite-pro-`; scene-only recordings
-use `scene-`. Friendly/product names are not consulted for this prefix.
+New recording and calibration directories are created side by side in the selected output folder, without a
+`calibration` wrapper. Names take the form `lite-YYMMDD-HHMMSS-####-r` for recordings and
+`lite-YYMMDD-HHMMSS-####-c` for calibrations. The program assigns the four-digit slot automatically. Pro uses `pro-`,
+mixed Lite/Pro eye sessions use `lite-pro-`, and scene-only recordings use `scene-`. Friendly/product names are not
+consulted for this prefix. Existing output directories are left in place.
 
 Lite Eye preview frames use `assets\xdc_lite_eye_fisheye_calibration.yaml` for OpenCV fisheye undistortion with the original
 calibration focal length. The transform order is undistort first, rotate Left Eye by 180 degrees, keep the full

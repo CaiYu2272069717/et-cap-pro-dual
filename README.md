@@ -12,7 +12,7 @@ Three hardware kits are strictly isolated by USB VID/PID so multiple kits plugge
 | **Pro V1** (`prov1`, Dual-USB) | `0EDC:2B10` (1920×1080 @ 30) | `0BDE:8076` (Right Eye only), ~240 fps | Monocular right eye · No master-wait · `assets/xdc_pro_lraspp.onnx` |
 | **3-USB Lite** (`lite`) | `10BB:2B08` (1920×1080 @ 30) | `0C45:6366` × 2 (`640×480 @ 30` or `320×240 @ 120` center-crop) | Binocular · Fisheye undistortion · `assets/xdc_lite_lraspp.onnx` |
 
-Auto-selection priority: `Pro V2 > Pro V1 > Lite`. You can also switch kits, toggle Lite 120 fps, or enable raw uncalibrated recording from **Camera Settings** (4th icon on the right toolbar) or CLI flags.
+The desktop app detects connected kits at startup and while the capture page is open. It starts preview when the cameras for the selected mode are present. If several kits are ready, the initial priority is `Pro V2 > Pro V1 > Lite`; a kit already connected takes precedence. The app does not automatically switch kits while recording or calibrating. **Camera Settings** still offers manual kit selection, a return to automatic detection, a Lite 120 fps option, and raw uncalibrated recording.
 
 ## Architecture Overview
 

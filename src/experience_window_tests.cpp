@@ -295,7 +295,7 @@ int main(int argc, char **argv) {
   }
 
   const CameraSpec scene = scene1080pCameraSpec();
-  if (scene.product != "USB Camera" || scene.vid != 0x0EDC || scene.pid != 0x2B10 ||
+  if (scene.product != "USB Camera" || scene.vid != 0x10BB || scene.pid != 0x2B08 ||
       scene.width != 1920 || scene.height != 1080 || scene.actualFps != 30) {
     return 60;
   }
