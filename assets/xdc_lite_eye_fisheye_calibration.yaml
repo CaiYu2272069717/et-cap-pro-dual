@@ -1,0 +1,66 @@
+%YAML:1.0
+---
+calibration_model: opencv_fisheye
+asset_version: 1
+camera_model: xdc_lite_eye
+image_width: 640
+image_height: 480
+notes: "XDC-Lite Eye only. Preview/manual calibration uses fisheye undistortion with camera_matrix focal length and the full 640x480 frame. XDC-Pro Eye does not use this asset. Left eye applies rotate_180 after undistortion."
+right_eye:
+   source_record: "C:/Users/yfson/Documents/Codespace/ET-YOLO/records/USB 2.0 Camera-260803-184031_calibration"
+   image_width: 640
+   image_height: 480
+   rms_reprojection_error_px: 0.29654717365041927
+   mean_view_error_px: 0.2748560580266741
+   max_view_error_px: 0.5682128817505062
+   apply_order: "undistort"
+   rotate_180_after_undistort: 0
+   camera_matrix: !!opencv-matrix
+      rows: 3
+      cols: 3
+      dt: d
+      data: [ 252.3574502632693, 0.0, 321.2083541918156,
+              0.0, 252.42926152313962, 257.66545116356775,
+              0.0, 0.0, 1.0 ]
+   distortion_coefficients: !!opencv-matrix
+      rows: 4
+      cols: 1
+      dt: d
+      data: [ 0.006004715792409597, 0.028249803940520506,
+              -0.04015838614455347, 0.017466902671354253 ]
+   new_camera_matrix_balance_0: !!opencv-matrix
+      rows: 3
+      cols: 3
+      dt: d
+      data: [ 175.11779880247985, 0.0, 323.8154091720472,
+              0.0, 175.16763061740983, 271.2266922862126,
+              0.0, 0.0, 1.0 ]
+left_eye:
+   source_record: "C:/Users/yfson/Documents/Codespace/ET-YOLO/records/USB 2.0 Camera-260803-185824_calibration"
+   image_width: 640
+   image_height: 480
+   rms_reprojection_error_px: 0.44785771193800566
+   mean_view_error_px: 0.41720468843567027
+   max_view_error_px: 0.7745933440039358
+   apply_order: "undistort_then_rotate_180"
+   rotate_180_after_undistort: 1
+   camera_matrix: !!opencv-matrix
+      rows: 3
+      cols: 3
+      dt: d
+      data: [ 249.65061149045442, 0.0, 329.0287232751867,
+              0.0, 250.11831101720244, 214.31852000466517,
+              0.0, 0.0, 1.0 ]
+   distortion_coefficients: !!opencv-matrix
+      rows: 4
+      cols: 1
+      dt: d
+      data: [ 0.04069075474846723, -0.03861218870626165,
+              0.02994723894187557, -0.00626102829943139 ]
+   new_camera_matrix_balance_0: !!opencv-matrix
+      rows: 3
+      cols: 3
+      dt: d
+      data: [ 174.78372184600187, 0.0, 348.908728750298,
+              0.0, 175.11116452079682, 195.61742885329838,
+              0.0, 0.0, 1.0 ]

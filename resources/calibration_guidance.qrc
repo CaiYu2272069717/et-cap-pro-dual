@@ -1,0 +1,7 @@
+<RCC>
+  <qresource prefix="/calibration-guide">
+    <file alias="ScreenPointPreparation.qml">../qml/calibration/ScreenPointPreparation.qml</file>
+    <file alias="Eyeball.qml">../qml/calibration/Eyeball.qml</file>
+    <file alias="assets/device_wireframe_photo_based_white_v2.png">../qml/calibration/assets/device_wireframe_photo_based_white_v2.png</file>
+  </qresource>
+</RCC>

@@ -1,0 +1,348 @@
+#include "experience_window.h"
+#include "application_license.h"
+#include "dialog_theme.h"
+#include "xdc_app_entry.h"
+
+#include <QtCore/QCoreApplication>
+#include <QtCore/QDebug>
+#include <QtCore/QDir>
+#include <QtCore/QDirIterator>
+#include <QtCore/QFile>
+#include <QtCore/QFileInfo>
+#include <QtCore/QStandardPaths>
+#include <QtCore/QStringList>
+#include <QtCore/QTimer>
+#include <QtGui/QFont>
+#include <QtGui/QFontDatabase>
+#include <QtGui/QClipboard>
+#include <QtGui/QIcon>
+#include <QtWidgets/QApplication>
+#include <QtWidgets/QMessageBox>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <filesystem>
+#include <memory>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+namespace {
+
+QIcon loadApplicationIcon() {
+  QIcon icon;
+  static constexpr std::array<int, 7> kIconSizes = {16, 24, 32, 48, 64, 128, 256};
+  for (const int size : kIconSizes) {
+    icon.addFile(QStringLiteral(":/icons/app_icon_%1.png").arg(size), QSize(size, size));
+  }
+  return icon;
+}
+
+std::filesystem::path findRuntimeAsset(const std::string &fileName) {
+  std::vector<std::filesystem::path> candidates;
+  const std::filesystem::path cwd = std::filesystem::current_path();
+  candidates.push_back(cwd / fileName);
+  candidates.push_back(cwd / "assets" / fileName);
+  candidates.push_back(cwd / "resources" / "fonts" / fileName);
+
+  const std::filesystem::path appDirectory =
+      QCoreApplication::applicationDirPath().toStdWString();
+  candidates.push_back(appDirectory / fileName);
+  candidates.push_back(appDirectory / "assets" / fileName);
+  candidates.push_back(appDirectory / "resources" / "fonts" / fileName);
+  candidates.push_back(appDirectory.parent_path() / fileName);
+  candidates.push_back(appDirectory.parent_path() / "resources" / "fonts" / fileName);
+  candidates.push_back(appDirectory.parent_path().parent_path() / fileName);
+  candidates.push_back(appDirectory.parent_path().parent_path() / "resources" / "fonts" / fileName);
+
+  for (const std::filesystem::path &candidate : candidates) {
+    std::error_code error;
+    if (std::filesystem::exists(candidate, error)) {
+      return candidate;
+    }
+  }
+  return {};
+}
+
+QStringList demoRecordingCandidates() {
+  QString movies = QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
+  if (movies.isEmpty()) {
+    movies = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+  }
+  const QStringList roots = {
+      QDir(movies).filePath(QStringLiteral("XDCLAB Eye Tracking")),
+      QDir(movies).filePath(QStringLiteral("XDCLAB-CAP")),
+      QDir(movies).filePath(QStringLiteral("XDCLAB CAP"))};
+
+  QFileInfoList found;
+  for (const QString &root : roots) {
+    if (!QFileInfo(root).isDir()) {
+      continue;
+    }
+    QDirIterator iterator(root, {QStringLiteral("*.xdc")}, QDir::Files,
+                          QDirIterator::Subdirectories);
+    while (iterator.hasNext()) {
+      found.push_back(QFileInfo(iterator.next()));
+    }
+  }
+  std::sort(found.begin(), found.end(),
+            [](const QFileInfo &left, const QFileInfo &right) {
+              return left.lastModified() > right.lastModified();
+            });
+  QStringList paths;
+  for (const QFileInfo &candidate : std::as_const(found)) {
+    const QString canonical = candidate.canonicalFilePath();
+    const QString path = QDir::toNativeSeparators(
+        canonical.isEmpty() ? candidate.absoluteFilePath() : canonical);
+    if (!paths.contains(path, Qt::CaseInsensitive)) {
+      paths.push_back(path);
+    }
+  }
+  return paths;
+}
+
+QString applicationStyleSheet() {
+  return QStringLiteral(R"(
+    QWidget {
+      background-color: #434343;
+      color: #f0f0f0;
+      font-family: "Noto Sans CJK SC";
+      font-size: 24px;
+      letter-spacing: 0px;
+    }
+    QLabel {
+      background: transparent;
+    }
+    QLineEdit, QPushButton, QComboBox {
+      min-width: 0px;
+      min-height: 0px;
+    }
+    QLineEdit {
+      background-color: #262626;
+      color: #f0f0f0;
+      border: 1px solid #f0f0f0;
+      border-radius: 0px;
+      padding: 0 20px;
+      selection-background-color: #5f8dd3;
+    }
+    QPushButton {
+      background-color: #595959;
+      color: #f0f0f0;
+      border: 1px solid #f0f0f0;
+      border-radius: 0px;
+      padding: 0 18px;
+      font-weight: 400;
+    }
+    QPushButton:hover {
+      background-color: #666666;
+    }
+    QPushButton#saveDirButton {
+      background-color: #262626;
+      color: #f0f0f0;
+      border: 1px solid #f0f0f0;
+      border-radius: 0px;
+      padding: 0 20px;
+      text-align: left;
+    }
+    QPushButton#saveDirButton:hover {
+      background-color: #262626;
+    }
+    QPushButton:disabled {
+      background-color: #3b3b3b;
+      color: #8d8d8d;
+      border-color: #4a4a4a;
+    }
+    QStatusBar {
+      background-color: #383838;
+      color: #f5f5f5;
+    }
+  )");
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  QApplication app(argc, argv);
+  app.setApplicationName(QStringLiteral("XDCLAB Eye Tracking"));
+  app.setApplicationDisplayName(QStringLiteral("XDCLAB Eye Tracking"));
+  app.setOrganizationName(QStringLiteral("XDCLAB"));
+  app.setOrganizationDomain(QStringLiteral("xdclab.com"));
+  app.setWindowIcon(loadApplicationIcon());
+
+  QString appFontFamily = QStringLiteral("Microsoft YaHei UI");
+  const std::filesystem::path fontPath = findRuntimeAsset("NotoSansCJKsc-Regular.otf");
+  if (!fontPath.empty()) {
+    const int fontId =
+        QFontDatabase::addApplicationFont(QString::fromStdWString(fontPath.wstring()));
+    if (fontId >= 0) {
+      const QStringList fontFamilies = QFontDatabase::applicationFontFamilies(fontId);
+      if (!fontFamilies.isEmpty()) {
+        appFontFamily = fontFamilies.front();
+      }
+    }
+  }
+  QFont appFont(appFontFamily);
+  appFont.setPixelSize(24);
+  app.setFont(appFont);
+  app.setStyleSheet(applicationStyleSheet());
+  installApplicationDialogTheme(app);
+
+  if (app.arguments().contains(QStringLiteral("--support-machine-code"))) {
+    const QString machineCode = etcap::applicationMachineCode();
+    if (machineCode.isEmpty()) {
+      QMessageBox::critical(nullptr, QStringLiteral("XDCLAB 支持信息"),
+                            QStringLiteral("无法读取设备支持代码。"));
+      return 1;
+    }
+    QGuiApplication::clipboard()->setText(machineCode);
+    QMessageBox::information(
+        nullptr, QStringLiteral("XDCLAB 支持信息"),
+        QStringLiteral("设备支持代码：%1\n\n该代码已复制到剪贴板。")
+            .arg(machineCode));
+    return 0;
+  }
+
+  const etcap::ApplicationLicensePathResult licenseArgument =
+      etcap::applicationLicensePathFromArguments(app.arguments());
+  if (!licenseArgument.isValid()) {
+    QMessageBox::critical(nullptr, QStringLiteral("启动参数错误"),
+                          licenseArgument.error);
+    return 1;
+  }
+  etcap::ApplicationLicenseConfiguration licenseConfiguration =
+      etcap::defaultApplicationLicenseConfiguration();
+  const bool requireLicense =
+      app.arguments().contains(QStringLiteral("--require-license")) ||
+      licenseArgument.hasPath() ||
+      qEnvironmentVariableIntValue("ETCAP_REQUIRE_LICENSE") != 0;
+  licenseConfiguration.bypassLicenseCheck = !requireLicense;
+  if (licenseArgument.hasPath()) {
+    licenseConfiguration.licenseFilePath =
+        QFileInfo(licenseArgument.path).absoluteFilePath();
+  }
+  auto licenseGuard = std::make_shared<etcap::ApplicationLicenseGuard>(
+      std::move(licenseConfiguration));
+
+  const etcap::XdcArgumentResult xdcArgument = etcap::xdcPathFromArguments(app.arguments());
+  etcap::XdcSingleInstanceEndpoint instanceEndpoint(QStringLiteral("XDCLAB-CAP-XDC-v1"));
+  if (xdcArgument.isValid() && xdcArgument.hasPath()) {
+    QString forwardError;
+    if (instanceEndpoint.forwardToPrimary(xdcArgument.path, &forwardError)) {
+      return 0;
+    }
+    if (!forwardError.isEmpty()) {
+      QMessageBox::critical(nullptr, QStringLiteral("无法打开 XDC 录像"), forwardError);
+      return 1;
+    }
+  }
+
+  ExperienceWindow *windowForEndpoint = nullptr;
+  QStringList pendingForwardedPaths;
+  QString endpointError;
+  const bool ownsEndpoint = instanceEndpoint.listen(
+      [&windowForEndpoint, &pendingForwardedPaths](const QString &path) {
+        if (windowForEndpoint != nullptr) {
+          (void)windowForEndpoint->openRecording(path);
+        } else {
+          pendingForwardedPaths.push_back(path);
+        }
+      },
+      &endpointError);
+  if (!ownsEndpoint && xdcArgument.isValid() && xdcArgument.hasPath()) {
+    QString retryError;
+    if (instanceEndpoint.forwardToPrimaryWithRetry(xdcArgument.path, &retryError)) {
+      return 0;
+    }
+    QMessageBox::critical(nullptr, QStringLiteral("无法打开 XDC 录像"),
+                          retryError.isEmpty() ? endpointError : retryError);
+    return 1;
+  }
+  if (!ownsEndpoint) {
+    qWarning("%s", qPrintable(endpointError));
+  }
+
+  const bool demoMode = app.arguments().contains(QStringLiteral("--demo"));
+  const QStringList demoRecordings =
+      demoMode ? demoRecordingCandidates() : QStringList();
+  if (demoMode && demoRecordings.isEmpty()) {
+    qWarning("Demo mode could not find an existing XDC recording.");
+  }
+  ExperienceWindow window(demoMode, nullptr, QString(), demoRecordings, {},
+                          std::move(licenseGuard));
+  windowForEndpoint = &window;
+
+  // Optional CLI kit selection and automated smoke-test exit timer.
+  const QStringList args = app.arguments();
+  bool lite120 = args.contains(QStringLiteral("--lite-120fps")) || etcap::isLiteEyeHighFpsEnabled();
+  QString kitArg;
+  int autoExitMs = 0;
+  QString summaryFile;
+  for (int i = 1; i < args.size(); ++i) {
+    const QString &a = args.at(i);
+    if (a.startsWith(QStringLiteral("--kit="))) {
+      kitArg = a.mid(QStringLiteral("--kit=").size()).trimmed().toLower();
+    } else if (a == QStringLiteral("--kit") && i + 1 < args.size()) {
+      kitArg = args.at(++i).trimmed().toLower();
+    } else if (a.startsWith(QStringLiteral("--auto-exit-ms="))) {
+      autoExitMs = a.mid(QStringLiteral("--auto-exit-ms=").size()).toInt();
+    } else if (a == QStringLiteral("--auto-exit-ms") && i + 1 < args.size()) {
+      autoExitMs = args.at(++i).toInt();
+    } else if (a.startsWith(QStringLiteral("--runtime-summary-file="))) {
+      summaryFile = a.mid(QStringLiteral("--runtime-summary-file=").size()).trimmed();
+    } else if (a == QStringLiteral("--runtime-summary-file") && i + 1 < args.size()) {
+      summaryFile = args.at(++i).trimmed();
+    }
+  }
+  if (kitArg == QStringLiteral("prov1") || kitArg == QStringLiteral("pro-v1") ||
+      kitArg == QStringLiteral("pro_v1")) {
+    window.selectHardwareKit(etcap::HardwareKit::ProV1, false);
+  } else if (kitArg == QStringLiteral("pro") || kitArg == QStringLiteral("prov2") ||
+             kitArg == QStringLiteral("pro-v2") || kitArg == QStringLiteral("pro_v2")) {
+    window.selectHardwareKit(etcap::HardwareKit::OneToThreePro, false);
+  } else if (kitArg == QStringLiteral("lite")) {
+    window.selectHardwareKit(etcap::HardwareKit::ThreeUsbLite, lite120);
+  } else if (lite120) {
+    window.selectHardwareKit(etcap::HardwareKit::ThreeUsbLite, true);
+  }
+
+  if (args.contains(QStringLiteral("--allow-raw-record"))) {
+    window.setRawRecordingAllowed(true);
+  }
+  window.show();
+  window.raise();
+  window.activateWindow();
+  if (autoExitMs > 0) {
+    QTimer::singleShot(autoExitMs, &window, [&window, summaryFile] {
+      const QString summary = window.liveRuntimeSummary();
+      if (!summaryFile.isEmpty()) {
+        QFile out(summaryFile);
+        if (out.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+          out.write(summary.toUtf8());
+          out.close();
+        }
+      }
+      qInfo().noquote() << summary;
+      window.close();
+    });
+  }
+  for (const QString &path : std::as_const(pendingForwardedPaths)) {
+    (void)window.openRecording(path);
+  }
+
+  QString associationError;
+  if (!etcap::registerXdcFileAssociation(QCoreApplication::applicationFilePath(),
+                                         &associationError)) {
+    qWarning("%s", qPrintable(associationError));
+  }
+  if (!xdcArgument.isValid()) {
+    QTimer::singleShot(0, &window, [&window, message = xdcArgument.error] {
+      QMessageBox::warning(&window, QStringLiteral("无法打开 XDC 录像"), message);
+    });
+  } else if (xdcArgument.hasPath()) {
+    QTimer::singleShot(0, &window, [&window, path = xdcArgument.path] {
+      (void)window.openRecording(path);
+    });
+  }
+  return app.exec();
+}

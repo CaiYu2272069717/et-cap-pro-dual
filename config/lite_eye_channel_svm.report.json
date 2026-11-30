@@ -1,0 +1,416 @@
+{
+  "format": "ECP1",
+  "feature_region": "central 64% of raw frame, resized to 64x48 grayscale pixels",
+  "source_policy": "correct XDC role names and pupil-valid positives; designated latest-XDC no-eye/occlusion segment as rejection negatives",
+  "archive_count": 35,
+  "archives": [
+    "20260805-195911-652",
+    "20260805-203509-731",
+    "20260805-212243-648",
+    "20260805-213858-104",
+    "20260805-214014-068",
+    "20260805-214136-456",
+    "20260805-214822-284",
+    "20260805-214926-432",
+    "20260805-215135-578",
+    "20260806-144259-289",
+    "20260806-144931-168",
+    "20260806-180527-645",
+    "20260806-183338-772",
+    "20260806-184455-501",
+    "20260806-190425-305",
+    "20260806-190828-197",
+    "20260807-164207-744",
+    "20260807-164250-451",
+    "20260807-164336-064",
+    "20260807-165239-718",
+    "20260807-165322-378",
+    "20260808-221534-774",
+    "20260808-221635-289",
+    "20260808-221825-783",
+    "20260808-222020-603",
+    "20260808-222148-642",
+    "20260808-222336-222",
+    "20260809-154457-131",
+    "20260813-200517-484",
+    "20260813-200553-060",
+    "20260813-200620-845",
+    "20260813-200649-976",
+    "20260813-200720-028",
+    "20260814-161535-492",
+    "20260815-165350-016"
+  ],
+  "skipped_archives": [
+    "20260804-234445-028",
+    "20260805-161009-620",
+    "20260805-161949-072"
+  ],
+  "samples_per_role_limit": 48,
+  "training_frames": 3346,
+  "linear_svm_c": 0.001,
+  "minimum_end_to_end_accuracy": 0.9,
+  "side_cross_validation": {
+    "folds": [
+      {
+        "test_archives": [
+          "20260805-195911-652",
+          "20260805-203509-731",
+          "20260805-212243-648",
+          "20260805-213858-104",
+          "20260805-214014-068",
+          "20260805-214136-456",
+          "20260805-214822-284"
+        ],
+        "frame_accuracy": 1.0,
+        "archive_accuracy": 1.0
+      },
+      {
+        "test_archives": [
+          "20260805-214926-432",
+          "20260805-215135-578",
+          "20260806-144259-289",
+          "20260806-144931-168",
+          "20260806-180527-645",
+          "20260806-183338-772",
+          "20260806-184455-501"
+        ],
+        "frame_accuracy": 1.0,
+        "archive_accuracy": 1.0
+      },
+      {
+        "test_archives": [
+          "20260806-190425-305",
+          "20260806-190828-197",
+          "20260807-164207-744",
+          "20260807-164250-451",
+          "20260807-164336-064",
+          "20260807-165239-718",
+          "20260807-165322-378"
+        ],
+        "frame_accuracy": 1.0,
+        "archive_accuracy": 1.0
+      },
+      {
+        "test_archives": [
+          "20260808-221534-774",
+          "20260808-221635-289",
+          "20260808-221825-783",
+          "20260808-222020-603",
+          "20260808-222148-642",
+          "20260808-222336-222",
+          "20260809-154457-131"
+        ],
+        "frame_accuracy": 1.0,
+        "archive_accuracy": 1.0
+      },
+      {
+        "test_archives": [
+          "20260813-200517-484",
+          "20260813-200553-060",
+          "20260813-200620-845",
+          "20260813-200649-976",
+          "20260813-200720-028",
+          "20260814-161535-492",
+          "20260815-165350-016"
+        ],
+        "frame_accuracy": 1.0,
+        "archive_accuracy": 1.0
+      }
+    ],
+    "mean_frame_accuracy": 1.0,
+    "mean_archive_accuracy": 1.0
+  },
+  "presence_negative_archive": "20260815-165350-016",
+  "presence_negative_start_seconds": 2.5,
+  "presence_negative_frames": 512,
+  "presence_negative_validation_policy": "five contiguous temporal folds; each held-out segment is excluded from presence training and evaluated by the deployed margins and voting policy",
+  "presence_cross_validation": {
+    "folds": [
+      {
+        "left_positive_accuracy": 1.0,
+        "right_positive_accuracy": 1.0,
+        "negative_accuracy": 0.9326923076923077,
+        "positive_frames": 672,
+        "negative_frames": 104
+      },
+      {
+        "left_positive_accuracy": 1.0,
+        "right_positive_accuracy": 1.0,
+        "negative_accuracy": 1.0,
+        "positive_frames": 672,
+        "negative_frames": 102
+      },
+      {
+        "left_positive_accuracy": 0.9851190476190477,
+        "right_positive_accuracy": 0.9851190476190477,
+        "negative_accuracy": 0.9705882352941176,
+        "positive_frames": 672,
+        "negative_frames": 102
+      },
+      {
+        "left_positive_accuracy": 0.9791666666666666,
+        "right_positive_accuracy": 0.9910714285714286,
+        "negative_accuracy": 0.8137254901960784,
+        "positive_frames": 672,
+        "negative_frames": 102
+      },
+      {
+        "left_positive_accuracy": 0.75,
+        "right_positive_accuracy": 0.8151515151515152,
+        "negative_accuracy": 0.9803921568627451,
+        "positive_frames": 658,
+        "negative_frames": 102
+      }
+    ],
+    "mean_left_positive_accuracy": 0.9428571428571427,
+    "mean_right_positive_accuracy": 0.9582683982683984,
+    "mean_negative_accuracy": 0.9394796380090498
+  },
+  "end_to_end_group_validation": {
+    "folds": [
+      {
+        "test_archives": [
+          "20260805-195911-652",
+          "20260805-203509-731",
+          "20260805-212243-648",
+          "20260805-213858-104",
+          "20260805-214014-068",
+          "20260805-214136-456",
+          "20260805-214822-284"
+        ],
+        "archive_decisions": {
+          "20260805-195911-652": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260805-203509-731": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260805-212243-648": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260805-213858-104": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260805-214014-068": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260805-214136-456": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260805-214822-284": {
+            "normal": "keep",
+            "reversed": "swap"
+          }
+        },
+        "keep_accuracy": 1.0,
+        "reversed_swap_accuracy": 1.0,
+        "no_eye_decision": "inconclusive",
+        "no_eye_frames_per_stream": 52
+      },
+      {
+        "test_archives": [
+          "20260805-214926-432",
+          "20260805-215135-578",
+          "20260806-144259-289",
+          "20260806-144931-168",
+          "20260806-180527-645",
+          "20260806-183338-772",
+          "20260806-184455-501"
+        ],
+        "archive_decisions": {
+          "20260805-214926-432": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260805-215135-578": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260806-144259-289": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260806-144931-168": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260806-180527-645": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260806-183338-772": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260806-184455-501": {
+            "normal": "keep",
+            "reversed": "swap"
+          }
+        },
+        "keep_accuracy": 1.0,
+        "reversed_swap_accuracy": 1.0,
+        "no_eye_decision": "inconclusive",
+        "no_eye_frames_per_stream": 51
+      },
+      {
+        "test_archives": [
+          "20260806-190425-305",
+          "20260806-190828-197",
+          "20260807-164207-744",
+          "20260807-164250-451",
+          "20260807-164336-064",
+          "20260807-165239-718",
+          "20260807-165322-378"
+        ],
+        "archive_decisions": {
+          "20260806-190425-305": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260806-190828-197": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260807-164207-744": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260807-164250-451": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260807-164336-064": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260807-165239-718": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260807-165322-378": {
+            "normal": "keep",
+            "reversed": "swap"
+          }
+        },
+        "keep_accuracy": 1.0,
+        "reversed_swap_accuracy": 1.0,
+        "no_eye_decision": "inconclusive",
+        "no_eye_frames_per_stream": 51
+      },
+      {
+        "test_archives": [
+          "20260808-221534-774",
+          "20260808-221635-289",
+          "20260808-221825-783",
+          "20260808-222020-603",
+          "20260808-222148-642",
+          "20260808-222336-222",
+          "20260809-154457-131"
+        ],
+        "archive_decisions": {
+          "20260808-221534-774": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260808-221635-289": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260808-221825-783": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260808-222020-603": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260808-222148-642": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260808-222336-222": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260809-154457-131": {
+            "normal": "keep",
+            "reversed": "swap"
+          }
+        },
+        "keep_accuracy": 1.0,
+        "reversed_swap_accuracy": 1.0,
+        "no_eye_decision": "inconclusive",
+        "no_eye_frames_per_stream": 51
+      },
+      {
+        "test_archives": [
+          "20260813-200517-484",
+          "20260813-200553-060",
+          "20260813-200620-845",
+          "20260813-200649-976",
+          "20260813-200720-028",
+          "20260814-161535-492",
+          "20260815-165350-016"
+        ],
+        "archive_decisions": {
+          "20260813-200517-484": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260813-200553-060": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260813-200620-845": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260813-200649-976": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260813-200720-028": {
+            "normal": "keep",
+            "reversed": "swap"
+          },
+          "20260814-161535-492": {
+            "normal": "inconclusive",
+            "reversed": "inconclusive"
+          },
+          "20260815-165350-016": {
+            "normal": "collecting",
+            "reversed": "collecting"
+          }
+        },
+        "keep_accuracy": 0.7142857142857143,
+        "reversed_swap_accuracy": 0.7142857142857143,
+        "no_eye_decision": "inconclusive",
+        "no_eye_frames_per_stream": 51
+      }
+    ],
+    "mean_keep_accuracy": 0.9428571428571428,
+    "mean_reversed_swap_accuracy": 0.9428571428571428,
+    "no_eye_never_swapped": true
+  },
+  "export": {
+    "descriptor_count": 3072,
+    "model_bytes": 36920,
+    "sha256": "35eda961b4e7033d69f3f53a6575cf2b853bfe21f70d80a84371a3baf8b38fc0",
+    "side_minimum_margin": 0.6,
+    "side_training_accuracy": 1.0,
+    "side_training_acceptance": 1.0,
+    "side_accepted_accuracy": 1.0,
+    "presence_minimum_margin": 0.1,
+    "left_presence_training_accuracy": 0.990234375,
+    "right_presence_training_accuracy": 0.98828125,
+    "left_positive_training_acceptance": 0.993421052631579,
+    "right_positive_training_acceptance": 0.9970131421744325,
+    "negative_training_rejection": 0.96875
+  }
+}

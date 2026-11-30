@@ -1,0 +1,44 @@
+# Build outputs
+/build/
+/out/
+/dist/
+/release/
+/.vs/
+/.vscode/
+/.deps/
+
+# Local Qt/conda environment
+/.conda-qt/
+/.conda-etcap-pro/
+
+# Runtime recordings and logs
+/recordings/
+/outputs/
+/*.mjpeg
+/*.timestamps.csv
+/*_timestamps.csv
+/*.xdc
+/*.zip
+/*.exe
+
+# Local diagnostics and discarded third-party experiments
+/scratch/
+/scene_seq*_frame*.jpg
+/scene_seq*_neighbors/
+/third_party/pye3d-detector-master/
+/third_party/pye3d-detector-master.zip
+
+# Python/cache/editor noise
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+Thumbs.db
+
+# CMake generated files outside build dir
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+*.ninja
+.ninja_*

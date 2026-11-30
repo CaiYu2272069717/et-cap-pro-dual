@@ -1,0 +1,15 @@
+{
+  "camera_id": "scene_camera",
+  "image_width": 1920,
+  "image_height": 1080,
+  "K": [[1333.947449, 0.000000, 959.186072], [0.000000, 1325.360001, 559.225242], [0.000000, 0.000000, 1.000000]],
+  "D": [0.198838, -1.128785, -0.003517, -0.002402, 2.277466],
+  "distortion_model": "opencv_pinhole",
+  "reprojection_error_px": 0.660310,
+  "board_type": "checkerboard",
+  "board_inner_corners": [12, 8],
+  "square_size_mm": 15.000000,
+  "image_count": 18,
+  "created_at": "",
+  "source": "calibration_video"
+}

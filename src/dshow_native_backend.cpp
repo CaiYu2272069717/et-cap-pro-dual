@@ -1,0 +1,315 @@
+#include "dshow_native_backend.hpp"
+
+#ifdef _WIN32
+#include <objbase.h>
+#include <dshow.h>
+#include <strmif.h>
+#include <uuids.h>
+#include <dvdmedia.h>
+#include <wrl/client.h>
+
+#include <atomic>
+#include <charconv>
+#include <cmath>
+#include <future>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <system_error>
+#include <utility>
+
+namespace etcap {
+namespace {
+using Microsoft::WRL::ComPtr;
+
+// SDK-independent declarations of the legacy quartz sample grabber ABI.
+constexpr GUID CLSID_SampleGrabber{0xc1f400a0,0x3f08,0x11d3,{0x9f,0x0b,0x00,0x60,0x08,0x03,0x9e,0x37}};
+constexpr GUID CLSID_NullRenderer{0xc1f400a4,0x3f08,0x11d3,{0x9f,0x0b,0x00,0x60,0x08,0x03,0x9e,0x37}};
+constexpr GUID IID_ISampleGrabber{0x6b652fff,0x11fe,0x4fce,{0x92,0xad,0x02,0x66,0xb5,0xd7,0xc7,0x8f}};
+constexpr GUID IID_ISampleGrabberCB{0x0579154a,0x2b53,0x4994,{0xb0,0xd0,0xe7,0x73,0x14,0x8e,0xff,0x85}};
+struct ISampleGrabberCB : IUnknown {
+  virtual HRESULT STDMETHODCALLTYPE SampleCB(double, IMediaSample *) = 0;
+  virtual HRESULT STDMETHODCALLTYPE BufferCB(double, BYTE *, long) = 0;
+};
+struct ISampleGrabber : IUnknown {
+  virtual HRESULT STDMETHODCALLTYPE SetOneShot(BOOL) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetMediaType(const AM_MEDIA_TYPE *) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetConnectedMediaType(AM_MEDIA_TYPE *) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetBufferSamples(BOOL) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetCurrentBuffer(long *, long *) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetCurrentSample(IMediaSample **) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetCallback(ISampleGrabberCB *, long) = 0;
+};
+
+void check(HRESULT hr, const char *step) {
+  if (FAILED(hr)) {
+    std::ostringstream message;
+    message << step << " (HRESULT 0x" << std::hex << static_cast<unsigned long>(hr) << ')';
+    throw std::runtime_error(message.str());
+  }
+}
+
+struct Apartment {
+  Apartment() { check(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "CoInitializeEx"); }
+  ~Apartment() { CoUninitialize(); }
+  Apartment(const Apartment &) = delete;
+  Apartment &operator=(const Apartment &) = delete;
+};
+
+std::string property(IPropertyBag *bag, LPCOLESTR key) {
+  VARIANT value;
+  VariantInit(&value);
+  struct Cleanup { VARIANT *v; ~Cleanup() { VariantClear(v); } } cleanup{&value};
+  if (FAILED(bag->Read(key, &value, nullptr)) || value.vt != VT_BSTR || !value.bstrVal) return {};
+  const int length = static_cast<int>(SysStringLen(value.bstrVal));
+  const int bytes = WideCharToMultiByte(CP_UTF8, 0, value.bstrVal, length, nullptr, 0, nullptr, nullptr);
+  std::string text(bytes, '\0');
+  if (bytes) WideCharToMultiByte(CP_UTF8, 0, value.bstrVal, length, text.data(), bytes, nullptr, nullptr);
+  return text;
+}
+
+std::string canonicalPath(std::string path) {
+  for (char &c : path) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+  for (const char *prefix : {"@device:pnp:", "@device_pnp_"}) {
+    if (path.compare(0, 12, prefix) == 0) return path.substr(12);
+  }
+  return path;
+}
+
+uint16_t usbId(const std::string &path, const char *tag) {
+  const auto pos = path.find(tag);
+  if (pos == std::string::npos || path.size() - pos < 8) return 0;
+  const char *begin = path.data() + pos + 4;
+  uint16_t id = 0;
+  const auto parsed = std::from_chars(begin, begin + 4, id, 16);
+  return parsed.ptr == begin + 4 && parsed.ec == std::errc{} ? id : 0;
+}
+
+template<class Visitor> void visitDevices(Visitor visit) {
+  ComPtr<ICreateDevEnum> devEnum;
+  check(CoCreateInstance(CLSID_SystemDeviceEnum, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&devEnum)), "device enumerator");
+  ComPtr<IEnumMoniker> list;
+  const auto hr = devEnum->CreateClassEnumerator(CLSID_VideoInputDeviceCategory, &list, 0);
+  if (hr == S_FALSE) return;
+  check(hr, "CreateClassEnumerator");
+  ComPtr<IMoniker> moniker;
+  for (;;) {
+    const auto next = list->Next(1, moniker.ReleaseAndGetAddressOf(), nullptr);
+    if (next == S_FALSE) break;
+    check(next, "IEnumMoniker::Next");
+    ComPtr<IPropertyBag> bag;
+    if (FAILED(moniker->BindToStorage(nullptr, nullptr, IID_PPV_ARGS(&bag)))) continue;
+    NativeDirectShowDevice device;
+    device.devicePath = property(bag.Get(), L"DevicePath");
+    if (device.devicePath.empty()) continue; // Never bind duplicate friendly names.
+    device.friendlyName = property(bag.Get(), L"FriendlyName");
+    const auto path = canonicalPath(device.devicePath);
+    device.vid = usbId(path, "vid_");
+    device.pid = usbId(path, "pid_");
+    visit(moniker.Get(), device);
+  }
+}
+
+void freeMediaType(AM_MEDIA_TYPE &mt) {
+  CoTaskMemFree(mt.pbFormat);
+  if (mt.pUnk) mt.pUnk->Release();
+}
+struct DeleteMediaType {
+  void operator()(AM_MEDIA_TYPE *mt) const { if (mt) { freeMediaType(*mt); CoTaskMemFree(mt); } }
+};
+
+REFERENCE_TIME matchingInterval(const AM_MEDIA_TYPE &mt, const CameraBackendConfig &cfg) {
+  if (mt.majortype != MEDIATYPE_Video || mt.subtype != MEDIASUBTYPE_MJPG || !mt.pbFormat) return -1;
+  auto interval = [&](const auto *info) -> REFERENCE_TIME {
+    return info->bmiHeader.biWidth == cfg.width &&
+           (info->bmiHeader.biHeight == cfg.height || info->bmiHeader.biHeight == -cfg.height)
+        ? info->AvgTimePerFrame : -1;
+  };
+  if (mt.formattype == FORMAT_VideoInfo && mt.cbFormat >= sizeof(VIDEOINFOHEADER))
+    return interval(reinterpret_cast<const VIDEOINFOHEADER *>(mt.pbFormat));
+  if (mt.formattype == FORMAT_VideoInfo2 && mt.cbFormat >= sizeof(VIDEOINFOHEADER2))
+    return interval(reinterpret_cast<const VIDEOINFOHEADER2 *>(mt.pbFormat));
+  return -1;
+}
+
+void setCaptureFormat(IAMStreamConfig *config, const CameraBackendConfig &cfg) {
+  int count = 0, size = 0;
+  check(config->GetNumberOfCapabilities(&count, &size), "GetNumberOfCapabilities");
+  if (size <= 0 || cfg.descriptorFps <= 0) throw std::runtime_error("Invalid capture capabilities/profile");
+  std::vector<BYTE> caps(size);
+  std::unique_ptr<AM_MEDIA_TYPE, DeleteMediaType> best;
+  double distance = std::numeric_limits<double>::infinity();
+  for (int i = 0; i < count; ++i) {
+    AM_MEDIA_TYPE *raw = nullptr;
+    const HRESULT hr = config->GetStreamCaps(i, &raw, caps.data());
+    std::unique_ptr<AM_MEDIA_TYPE, DeleteMediaType> mt(raw);
+    if (hr != S_OK || !mt) continue;
+    const auto interval = matchingInterval(*mt, cfg);
+    if (interval <= 0) continue;
+    const double delta = std::abs(static_cast<double>(interval) - 1e7 / cfg.descriptorFps);
+    if (delta < distance) { best = std::move(mt); distance = delta; }
+  }
+  if (!best) throw std::runtime_error("No matching MJPG capture mode: " + cfg.label);
+  check(config->SetFormat(best.get()), "IAMStreamConfig::SetFormat(MJPG)");
+}
+
+class Callback final : public ISampleGrabberCB {
+public:
+  Callback(const CameraBackendConfig &c, FrameCallback cb)
+      : width_(c.width), height_(c.height), onFrame_(std::move(cb)) {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (iid != IID_IUnknown && iid != IID_ISampleGrabberCB) return E_NOINTERFACE;
+    *out = static_cast<ISampleGrabberCB *>(this);
+    AddRef();
+    return S_OK;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const ULONG count = --refs_;
+    if (!count) delete this;
+    return count;
+  }
+  HRESULT STDMETHODCALLTYPE SampleCB(double, IMediaSample *) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE BufferCB(double time, BYTE *buf, long len) override {
+    if (!buf || len <= 0) return S_OK;
+    try {
+      const char *data = reinterpret_cast<const char *>(buf);
+      size_t size = static_cast<size_t>(len);
+      // Trim UVC/DirectShow leading junk before SOI (0xFF 0xD8) and trailing padding after EOI (0xFF 0xD9).
+      // Drop incomplete/corrupted USB transfer packets that lack valid JPEG markers.
+      if (size < 4) return S_OK;
+      size_t start = 0;
+      while (start + 1 < size && !(static_cast<unsigned char>(data[start]) == 0xFF &&
+                                   static_cast<unsigned char>(data[start + 1]) == 0xD8)) {
+        ++start;
+      }
+      if (start + 3 >= size) return S_OK;
+      size_t end = size;
+      while (end >= start + 4 && !(static_cast<unsigned char>(data[end - 2]) == 0xFF &&
+                                   static_cast<unsigned char>(data[end - 1]) == 0xD9)) {
+        --end;
+      }
+      if (end < start + 4) return S_OK;
+      data += start;
+      size = end - start;
+      onFrame_({data, size, width_, height_,
+                ++sequence_, false, nowSteadySeconds(), nowWallUtcSeconds(), time});
+      return S_OK;
+    } catch (...) { return E_FAIL; } // No C++ exception across a COM boundary.
+  }
+private:
+  std::atomic<ULONG> refs_{1};
+  uint32_t width_, height_, sequence_ = 0;
+  FrameCallback onFrame_;
+};
+} // namespace
+
+std::vector<NativeDirectShowDevice> enumerateNativeDirectShowDevices() {
+  try {
+    // Qt's UI thread may already be STA. Do not change or borrow its apartment.
+    return std::async(std::launch::async, [] {
+      Apartment apartment;
+      std::vector<NativeDirectShowDevice> devices;
+      visitDevices([&](IMoniker *, const auto &d) { devices.push_back(d); });
+      return devices;
+    }).get();
+  } catch (const std::exception &) { return {}; }
+}
+
+struct NativeDirectShowBackend::State {
+  Apartment apartment; // Destructed last, on the capture control thread.
+  ComPtr<Callback> callback;
+  ComPtr<IFilterGraph2> graph;
+  ComPtr<ISampleGrabber> grabber;
+  ComPtr<IMediaControl> control;
+  ~State() {
+    if (control) control->Stop();
+    if (grabber) grabber->SetCallback(nullptr, 1);
+  }
+};
+
+NativeDirectShowBackend::NativeDirectShowBackend() = default;
+NativeDirectShowBackend::~NativeDirectShowBackend() = default;
+void NativeDirectShowBackend::stop() { state_.reset(); }
+bool NativeDirectShowBackend::start(const CameraBackendConfig &cfg, FrameCallback onFrame, ErrorCallback onError) {
+  stop();
+  try {
+    auto s = std::make_unique<State>();
+    const auto path = canonicalPath(cfg.dshowAltName);
+    ComPtr<IMoniker> match;
+    visitDevices([&](IMoniker *moniker, const auto &d) {
+      if (!path.empty() && canonicalPath(d.devicePath) == path) match = moniker;
+    });
+    if (!match || !onFrame) throw std::runtime_error("No matching DirectShow device/callback: " + cfg.label);
+    ComPtr<IBaseFilter> src, grab, sink;
+    check(match->BindToObject(nullptr, nullptr, IID_PPV_ARGS(&src)), "BindToObject");
+    check(CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&s->graph)), "FilterGraph");
+    ComPtr<ICaptureGraphBuilder2> builder;
+    check(CoCreateInstance(CLSID_CaptureGraphBuilder2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&builder)), "CaptureGraphBuilder2");
+    check(builder->SetFiltergraph(s->graph.Get()), "SetFiltergraph");
+    check(s->graph->AddFilter(src.Get(), L"Camera"), "AddFilter(camera)");
+    ComPtr<IAMStreamConfig> config;
+    check(builder->FindInterface(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, src.Get(), IID_PPV_ARGS(&config)), "FindInterface(IAMStreamConfig)");
+    setCaptureFormat(config.Get(), cfg); // Must precede RenderStream; no YUY2 fallback.
+    check(CoCreateInstance(CLSID_SampleGrabber, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&grab)), "SampleGrabber");
+    check(CoCreateInstance(CLSID_NullRenderer, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&sink)), "NullRenderer");
+    check(s->graph->AddFilter(grab.Get(), L"MJPG grabber"), "AddFilter(grabber)");
+    check(s->graph->AddFilter(sink.Get(), L"Null renderer"), "AddFilter(renderer)");
+    check(grab->QueryInterface(IID_ISampleGrabber, reinterpret_cast<void **>(s->grabber.GetAddressOf())), "ISampleGrabber");
+    AM_MEDIA_TYPE requested{};
+    requested.majortype = MEDIATYPE_Video;
+    requested.subtype = MEDIASUBTYPE_MJPG;
+    check(s->grabber->SetMediaType(&requested), "SetMediaType(MJPG)");
+    check(s->grabber->SetBufferSamples(FALSE), "SetBufferSamples");
+    check(s->grabber->SetOneShot(FALSE), "SetOneShot");
+    s->callback.Attach(new Callback(cfg, std::move(onFrame)));
+    check(s->grabber->SetCallback(s->callback.Get(), 1), "SetCallback(BufferCB)");
+    ComPtr<IPin> srcOut, grabIn, grabOut, sinkIn;
+    check(builder->FindPin(src.Get(), PINDIR_OUTPUT, &PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, TRUE, 0, &srcOut),
+          "FindPin(Camera capture out)");
+    check(builder->FindPin(grab.Get(), PINDIR_INPUT, nullptr, nullptr, TRUE, 0, &grabIn),
+          "FindPin(SampleGrabber in)");
+    check(builder->FindPin(grab.Get(), PINDIR_OUTPUT, nullptr, nullptr, TRUE, 0, &grabOut),
+          "FindPin(SampleGrabber out)");
+    check(builder->FindPin(sink.Get(), PINDIR_INPUT, nullptr, nullptr, TRUE, 0, &sinkIn),
+          "FindPin(NullRenderer in)");
+    check(s->graph->ConnectDirect(srcOut.Get(), grabIn.Get(), nullptr), "ConnectDirect(Camera->Grabber MJPG)");
+    check(s->graph->ConnectDirect(grabOut.Get(), sinkIn.Get(), nullptr), "ConnectDirect(Grabber->NullRenderer)");
+    AM_MEDIA_TYPE connected{};
+    const HRESULT connectedHr = s->grabber->GetConnectedMediaType(&connected);
+    const bool mjpg = matchingInterval(connected, cfg) >= 0;
+    freeMediaType(connected);
+    check(connectedHr, "GetConnectedMediaType");
+    if (!mjpg) throw std::runtime_error("Graph negotiated a non-matching capture mode");
+    ComPtr<IMediaFilter> mediaFilter;
+    if (SUCCEEDED(s->graph.As(&mediaFilter))) {
+      // Disable reference clock pacing so NullRenderer does not throttle high-FPS
+      // UVC cameras (e.g. 1-to-3 Pro advertising 24 fps while outputting ~240 fps).
+      mediaFilter->SetSyncSource(nullptr);
+    }
+    check(s->graph.As(&s->control), "IMediaControl");
+    check(s->control->Run(), "IMediaControl::Run");
+    state_ = std::move(s);
+    return true;
+  } catch (const std::exception &e) {
+    if (onError) onError(e.what());
+    return false;
+  }
+}
+} // namespace etcap
+
+#else
+namespace etcap {
+struct NativeDirectShowBackend::State {};
+NativeDirectShowBackend::NativeDirectShowBackend() = default;
+NativeDirectShowBackend::~NativeDirectShowBackend() = default;
+std::vector<NativeDirectShowDevice> enumerateNativeDirectShowDevices() { return {}; }
+void NativeDirectShowBackend::stop() {}
+bool NativeDirectShowBackend::start(const CameraBackendConfig &, FrameCallback, ErrorCallback onError) {
+  if (onError) onError("DirectShow is only available on Windows");
+  return false;
+}
+} // namespace etcap
+#endif

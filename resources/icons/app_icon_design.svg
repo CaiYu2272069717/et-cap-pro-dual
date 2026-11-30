@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="XDCLAB Eye Tracking transparent design icon">
+  <circle cx="256" cy="256" r="188" fill="none" stroke="#f8f9fb" stroke-width="78" stroke-linecap="round" stroke-dasharray="886 295" transform="rotate(24 256 256)"/>
+  <path d="M184 184 L328 328" fill="none" stroke="#f8f9fb" stroke-width="66" stroke-linecap="round"/>
+  <path d="M328 184 L184 328" fill="none" stroke="#f8f9fb" stroke-width="66" stroke-linecap="round"/>
+  <circle cx="256" cy="256" r="188" fill="none" stroke="#050505" stroke-width="58" stroke-linecap="round" stroke-dasharray="886 295" transform="rotate(24 256 256)"/>
+  <path d="M184 184 L328 328" fill="none" stroke="#050505" stroke-width="48" stroke-linecap="round"/>
+  <path d="M328 184 L184 328" fill="none" stroke="#050505" stroke-width="48" stroke-linecap="round"/>
+  <circle cx="386" cy="126" r="27" fill="#18c8e8" stroke="#ffffff" stroke-width="10"/>
+</svg>

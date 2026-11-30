@@ -1,0 +1,14 @@
+<RCC>
+  <qresource prefix="/prototype-icons">
+    <file alias="home.svg">../ui-prototype/assets/lucide-house.svg</file>
+    <file alias="play.svg">../ui-prototype/assets/lucide-play.svg</file>
+    <file alias="stop.svg">../ui-prototype/assets/lucide-square.svg</file>
+    <file alias="calibration.svg">../ui-prototype/assets/lucide-crosshair.svg</file>
+    <file alias="settings.svg">../ui-prototype/assets/lucide-settings.svg</file>
+    <file alias="device.svg">../ui-prototype/assets/lucide-video.svg</file>
+    <file alias="playback.svg">../ui-prototype/assets/playback.svg</file>
+    <file alias="folder.svg">../ui-prototype/assets/folder.svg</file>
+    <file alias="info.svg">../ui-prototype/assets/lucide-info.svg</file>
+    <file alias="xdclab.svg">xdclab.svg</file>
+  </qresource>
+</RCC>

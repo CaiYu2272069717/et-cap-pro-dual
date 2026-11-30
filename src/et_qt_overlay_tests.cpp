@@ -1,0 +1,735 @@
+#include "et_qt_overlay.h"
+#include "organic_gaze_overlay.h"
+#include "camera_reconnect_policy.h"
+#include "camera_selection_policy.h"
+#include "camera_operation_gate.h"
+#include "connection_banner_policy.h"
+#include "near_eye_detection_status.h"
+#include "near_eye_generation_gate.h"
+#include "near_eye_preview_processor.h"
+#include "near_eye_preview_sync.h"
+#include "near_eye_stability_history.h"
+#include "recording_sequence_policy.h"
+
+#include <QtCore/QElapsedTimer>
+#include <QtGui/QImage>
+#include <QtGui/QPainter>
+
+#include <condition_variable>
+#include <limits>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+
+namespace {
+
+void require(bool condition, const char *message) {
+  if (!condition) {
+    throw std::runtime_error(message);
+  }
+}
+
+void testFilledMarkerDoesNotLeakBrushState() {
+  QImage image(64, 64, QImage::Format_ARGB32);
+  image.fill(Qt::black);
+
+  QPainter painter(&image);
+  painter.setBrush(Qt::NoBrush);
+  painter.setPen(Qt::NoPen);
+
+  etcap::drawFilledMarkerPreservingPainterState(painter, QPointF(32.0, 32.0), 4.0,
+                                                QColor("#101010"), QColor("#18c7ff"), 2);
+
+  require(painter.brush().style() == Qt::NoBrush,
+          "filled marker drawing must preserve caller brush state");
+}
+
+void testHighVisibilityGazeMarkerIsRedAndPreservesPainterState() {
+  QImage image(96, 96, QImage::Format_ARGB32);
+  image.fill(Qt::transparent);
+
+  QPainter painter(&image);
+  painter.setBrush(Qt::NoBrush);
+  painter.setPen(Qt::NoPen);
+  etcap::drawHighVisibilityGazeMarker(painter, QPointF(48.0, 48.0));
+
+  const QColor center = image.pixelColor(48, 48);
+  const QColor ring = image.pixelColor(61, 48);
+  const QColor formerCrosshair = image.pixelColor(69, 48);
+  require(center.alpha() >= 70 && center.alpha() <= 110 &&
+              center.red() > 220 &&
+              center.green() < 80 && center.blue() < 90,
+          "gaze marker must have a translucent red heat-map fill");
+  require(ring.alpha() > 220 && ring.red() > 220 &&
+              ring.green() < 80 && ring.blue() < 90,
+          "gaze marker must retain an opaque red ring");
+  require(formerCrosshair.alpha() < 10,
+          "gaze marker must not retain crosshair arms");
+  int translucentRedPixels = 0;
+  int opaqueRedPixels = 0;
+  int darkPixels = 0;
+  int whitePixels = 0;
+  for (int y = 0; y < image.height(); ++y) {
+    for (int x = 0; x < image.width(); ++x) {
+      const QColor pixel = image.pixelColor(x, y);
+      if (pixel.alpha() >= 60 && pixel.alpha() <= 150 &&
+          pixel.red() > 190 &&
+          pixel.green() < 110 && pixel.blue() < 120) {
+        ++translucentRedPixels;
+      }
+      if (pixel.alpha() > 200 && pixel.red() > 190 &&
+          pixel.green() < 110 && pixel.blue() < 120) {
+        ++opaqueRedPixels;
+      }
+      if (pixel.alpha() > 80 && pixel.red() < 55 &&
+          pixel.green() < 55 && pixel.blue() < 55) {
+        ++darkPixels;
+      }
+      if (pixel.alpha() > 80 && pixel.red() > 220 &&
+          pixel.green() > 220 && pixel.blue() > 220) {
+        ++whitePixels;
+      }
+    }
+  }
+  require(translucentRedPixels > 200 && opaqueRedPixels > 100,
+          "gaze marker must combine a red ring with translucent red fill");
+  require(darkPixels == 0,
+          "heat-map gaze marker must not retain the dark crosshair underlay");
+  require(whitePixels == 0,
+          "gaze marker must not retain the old white ring");
+  require(painter.brush().style() == Qt::NoBrush &&
+              painter.pen().style() == Qt::NoPen,
+          "gaze marker drawing must preserve caller painter state");
+}
+
+void testOrganicGazeTrailUsesReferenceAdaptiveFilterAndWindow() {
+  etcap::OrganicGazeTrail trail;
+  const QSize sourceSize(1920, 1080);
+  require(trail.update(QPointF(100.0, 200.0), 0, sourceSize),
+          "the first valid gaze sample must start an organic trail");
+  require(trail.update(QPointF(120.0, 220.0), 33, sourceSize),
+          "a nearby gaze sample must extend the organic trail");
+
+  std::vector<QPointF> points = trail.sourcePoints();
+  const qreal distance = std::hypot(20.0, 20.0);
+  const qreal alpha = 0.30 + distance / 360.0;
+  require(points.size() == 2 &&
+              std::abs(points.back().x() - (100.0 + alpha * 20.0)) <
+                  1.0e-9 &&
+              std::abs(points.back().y() - (200.0 + alpha * 20.0)) <
+                  1.0e-9,
+          "organic trail filtering must match the reference adaptive formula");
+
+  for (int index = 2; index < 20; ++index) {
+    require(trail.update(QPointF(100.0 + index * 20.0, 220.0),
+                         index * 33, sourceSize),
+            "valid moving gaze samples must remain renderable");
+  }
+  require(trail.size() <= etcap::kOrganicGazeTrailMaximumSamples,
+          "organic trail must retain at most the reference twelve samples");
+
+  require(trail.update(QPointF(1000.0, 600.0), 660, sourceSize),
+          "a valid large-jump sample must remain renderable");
+  points = trail.sourcePoints();
+  require(points.size() == 1 && points.front() == QPointF(1000.0, 600.0),
+          "a jump over 240 px must start a new isolated heat spot");
+}
+
+void testOrganicHeatmapKeepsCurrentCenterDeepest() {
+  QImage image(320, 200, QImage::Format_ARGB32);
+  image.fill(Qt::transparent);
+  QPainter painter(&image);
+  painter.setPen(Qt::NoPen);
+  painter.setBrush(Qt::NoBrush);
+
+  etcap::OrganicGazeHeatmapCache cache;
+  const std::vector<QPointF> points = {
+      QPointF(80.0, 100.0), QPointF(120.0, 100.0),
+      QPointF(160.0, 100.0)};
+  etcap::drawMappedOrganicGazeHeatmap(
+      painter, QRectF(0.0, 0.0, 320.0, 200.0),
+      QRectF(0.0, 0.0, 320.0, 200.0), image.size(), points, 7, &cache);
+
+  const QColor historical = image.pixelColor(80, 100);
+  const QColor fusedTrail = image.pixelColor(120, 100);
+  const QColor current = image.pixelColor(160, 100);
+  const QColor outside = image.pixelColor(0, 0);
+  require(current.alpha() >= 200 &&
+              current.alpha() > historical.alpha() + 40 &&
+              current.red() > 220 && current.green() < 70 &&
+              current.blue() < 80,
+          "the current filtered gaze center must be the deepest red");
+  require(historical.alpha() >= 45 &&
+              fusedTrail.alpha() >= historical.alpha(),
+          "older samples must remain as a lighter fused red heat trail");
+  require(outside.alpha() == 0,
+          "organic heatmap rendering must stay within its local effect bounds");
+  require(painter.pen().style() == Qt::NoPen &&
+              painter.brush().style() == Qt::NoBrush,
+          "organic heatmap drawing must preserve caller painter state");
+
+  QImage cachedImage(image.size(), QImage::Format_ARGB32);
+  cachedImage.fill(Qt::transparent);
+  QPainter cachedPainter(&cachedImage);
+  etcap::drawMappedOrganicGazeHeatmap(
+      cachedPainter, QRectF(0.0, 0.0, 320.0, 200.0),
+      QRectF(0.0, 0.0, 320.0, 200.0), cachedImage.size(), points, 7,
+      &cache);
+  require(cache.buildCount() == 1 &&
+              cachedImage.pixelColor(160, 100) == current,
+          "an unchanged trail and layout must reuse the rendered heatmap");
+  etcap::drawMappedOrganicGazeHeatmap(
+      cachedPainter, QRectF(0.0, 0.0, 320.0, 200.0),
+      QRectF(0.0, 0.0, 320.0, 200.0), cachedImage.size(), points, 8,
+      &cache);
+  require(cache.buildCount() == 2,
+          "a new gaze observation must invalidate the rendered heatmap cache");
+}
+
+void testOrganicHeatmapWorstCaseFitsFrameBudget() {
+  const QSize sourceSize(1920, 1080);
+  const QSize viewportSize(1152, 656);
+  const QRectF viewport(QPointF(0.0, 0.0), viewportSize);
+  const std::vector<QPointF> nearThresholdSweep = {
+      QPointF(100.0, 100.0), QPointF(250.0, 270.0),
+      QPointF(400.0, 440.0), QPointF(550.0, 610.0),
+      QPointF(700.0, 780.0), QPointF(850.0, 950.0),
+      QPointF(1070.0, 950.0), QPointF(1290.0, 950.0),
+      QPointF(1510.0, 950.0), QPointF(1730.0, 950.0),
+      QPointF(1580.0, 780.0), QPointF(1730.0, 610.0)};
+
+  std::int64_t bestColdRenderNs =
+      std::numeric_limits<std::int64_t>::max();
+  for (int run = 0; run < 4; ++run) {
+    QImage image(viewportSize, QImage::Format_ARGB32);
+    image.fill(Qt::transparent);
+    QPainter painter(&image);
+    etcap::OrganicGazeHeatmapCache cache;
+    QElapsedTimer timer;
+    timer.start();
+    etcap::drawMappedOrganicGazeHeatmap(
+        painter, viewport, viewport, sourceSize, nearThresholdSweep,
+        static_cast<std::uint64_t>(run + 1), &cache);
+    bestColdRenderNs = std::min(bestColdRenderNs, timer.nsecsElapsed());
+    require(cache.buildCount() == 1,
+            "each cold worst-case render must build exactly one heatmap");
+  }
+
+  if (bestColdRenderNs >= 33'000'000) {
+    qWarning("organic heatmap best cold render: %.3f ms",
+             bestColdRenderNs / 1'000'000.0);
+  }
+  require(bestColdRenderNs < 33'000'000,
+          "a twelve-sample near-threshold sweep at the largest viewport "
+          "must fit the 30 fps frame budget");
+}
+
+void testMappedHighVisibilityGazeMarkerStaysInsideCenterCroppedViewport() {
+  const QRectF centerCroppedImage(-50.0, 0.0, 200.0, 100.0);
+  const QRectF viewport(0.0, 0.0, 100.0, 100.0);
+  const QSize sourceSize(200, 100);
+  const qreal inset = etcap::highVisibilityGazeMarkerPaintExtent();
+
+  const auto center = etcap::mappedHighVisibilityGazeMarkerCenter(
+      centerCroppedImage, viewport, sourceSize, QPointF(100.0, 50.0));
+  const auto left = etcap::mappedHighVisibilityGazeMarkerCenter(
+      centerCroppedImage, viewport, sourceSize, QPointF(0.0, 50.0));
+  const auto right = etcap::mappedHighVisibilityGazeMarkerCenter(
+      centerCroppedImage, viewport, sourceSize, QPointF(200.0, 50.0));
+  const auto top = etcap::mappedHighVisibilityGazeMarkerCenter(
+      centerCroppedImage, viewport, sourceSize, QPointF(100.0, 0.0));
+  const auto bottom = etcap::mappedHighVisibilityGazeMarkerCenter(
+      centerCroppedImage, viewport, sourceSize, QPointF(100.0, 100.0));
+
+  require(center && left && right && top && bottom,
+          "valid gaze points must map into the visible center-cropped viewport");
+  require(*center == QPointF(50.0, 50.0),
+          "center gaze must retain its mapped center");
+  require(std::abs(left->x() - inset) < 1e-9 &&
+              std::abs(right->x() - (viewport.right() - inset)) < 1e-9 &&
+              std::abs(top->y() - inset) < 1e-9 &&
+              std::abs(bottom->y() - (viewport.bottom() - inset)) < 1e-9,
+          "all edge gaze points must be inset by the complete ring shadow extent");
+}
+
+void testNearEyeOverlayMapsSourceCenterToPreviewCenter() {
+  const QRectF source(0.0, 0.0, 640.0, 480.0);
+  const QRectF preview(80.0, 0.0, 640.0, 480.0);
+
+  const QPointF mapped =
+      etcap::mapNearEyeSourcePoint(source, preview, QPointF(320.0, 240.0));
+
+  require(mapped == QPointF(400.0, 240.0),
+          "source center must map to displayed-image center");
+}
+
+void testCompletedNearEyeFrameRemainsRenderableAfterNewCaptureArrives() {
+  const std::uint32_t processedSequence = 41;
+  const std::uint32_t currentCaptureSequence = 42;
+  require(processedSequence != currentCaptureSequence,
+          "test setup must model asynchronous inference lag");
+  require(etcap::nearEyeResultRenderable(true, true),
+          "a completed result must remain renderable after acquisition advances");
+}
+
+void testNearEyeOverlayVisibilityFollowsDisplaySettings() {
+  require(etcap::nearEyeOverlayVisible(true, true),
+          "enabled preview and overlay settings must allow near-eye overlay drawing");
+  require(!etcap::nearEyeOverlayVisible(true, false),
+          "disabled overlay setting must suppress near-eye overlay drawing");
+  require(!etcap::nearEyeOverlayVisible(false, true),
+          "hidden preview must suppress near-eye overlay drawing");
+}
+
+void testNearEyeOverlayClipConfinesDrawingToPreview() {
+  QImage image(32, 32, QImage::Format_ARGB32);
+  image.fill(Qt::transparent);
+
+  QPainter painter(&image);
+  etcap::clipNearEyeOverlayToPreview(painter, QRectF(8.0, 8.0, 16.0, 16.0));
+  painter.fillRect(QRectF(0.0, 0.0, 32.0, 32.0), Qt::green);
+  painter.end();
+
+  require(image.pixelColor(4, 4).alpha() == 0,
+          "near-eye overlay drawing must not escape the preview rectangle");
+  require(image.pixelColor(16, 16).alpha() != 0,
+          "near-eye overlay drawing must remain visible inside the preview rectangle");
+}
+
+void testNearEyeDetectionStatusReportsOnlyDetectionAndModelState() {
+  etcap::NearEyeDetectionStatusInput input;
+  require(etcap::nearEyeDetectionStatusText(input) ==
+              QStringLiteral("NEAR EYE  2D检测未成功 · 3D模型未建立"),
+          "stopped processor must report unsuccessful 2D detection and no 3D model");
+
+  input.processorRunning = true;
+  require(etcap::nearEyeDetectionStatusText(input) ==
+              QStringLiteral("NEAR EYE  2D检测未成功 · 3D模型未建立"),
+          "running processor without output must keep both states negative");
+
+  input.hasProcessedFrame = true;
+  require(etcap::nearEyeDetectionStatusText(input) ==
+              QStringLiteral("NEAR EYE  2D检测未成功 · 3D模型未建立"),
+          "processed frame without a pupil must report unsuccessful 2D detection");
+
+  input.pupilDetected = true;
+  require(etcap::nearEyeDetectionStatusText(input) ==
+              QStringLiteral("NEAR EYE  2D检测成功 · 3D模型未建立"),
+          "pupil-only result must report successful 2D detection and no 3D model");
+
+  input.eyeModelValid = true;
+  require(etcap::nearEyeDetectionStatusText(input) ==
+              QStringLiteral("NEAR EYE  2D检测成功 · 3D模型已建立"),
+          "valid model must report successful 2D detection and an established 3D model");
+
+  input.pupilDetected = false;
+  require(etcap::nearEyeDetectionStatusText(input) ==
+              QStringLiteral("NEAR EYE  2D检测未成功 · 3D模型已建立"),
+          "2D detection and 3D model state must be reported independently");
+}
+
+void testCalibrationGazeQualityIgnoresModelConfidence() {
+  etcap::NearEyePreviewResult result;
+  result.eyeModelValid = true;
+  result.eyeModel.valid = true;
+  result.eyeModel.modelConfidence = 0.10;
+  require(etcap::nearEyeCalibrationGazeQualityUsable(result),
+          "calibration must accept a valid 3D gaze regardless of model confidence");
+
+  result.eyeModel.modelConfidence = std::numeric_limits<double>::quiet_NaN();
+  require(etcap::nearEyeCalibrationGazeQualityUsable(result),
+          "model confidence must not participate in the calibration gaze gate");
+
+  result.eyeModel.valid = false;
+  require(!etcap::nearEyeCalibrationGazeQualityUsable(result),
+          "calibration must still require a valid 3D gaze result");
+}
+
+void testRealtimeGazeQualityDoesNotRequireCalibrationStability() {
+  etcap::NearEyePreviewResult result;
+  result.frame.hasFrame = true;
+  result.pupilDetected = true;
+  result.pupil.valid = true;
+  result.pupil.cx = 320.0;
+  result.pupil.cy = 240.0;
+  result.pupil.majorRadius = 20.0;
+  result.pupil.minorRadius = 15.0;
+  result.pupil.thetaRadians = 0.25;
+  result.eyeModelValid = true;
+  result.eyeModel.valid = true;
+  result.eyeModel.modelConfidence = 0.50;
+  result.stable = false;
+  result.stableSeconds = 0.0;
+
+  require(etcap::nearEyeRealtimeGazeQualityUsable(result),
+          "a current valid 3D gaze must map even while the calibration stability window is open");
+
+  result.eyeModel.modelConfidence = 0.49;
+  require(etcap::nearEyeRealtimeGazeQualityUsable(result),
+          "realtime mapping must ignore model confidence once 3D geometry is valid");
+}
+
+void testNearEyeStabilityHistorySuppliesFourteenPriorFrames() {
+  etcap::NearEyeStabilityHistory history;
+  for (uint32_t sequence = 1; sequence <= 14; ++sequence) {
+    etcap::NearEyePreviewFrame frame;
+    frame.jpeg = QByteArray("frame");
+    frame.sequence = sequence;
+    frame.steadySeconds = sequence / 30.0;
+    frame.width = 640;
+    frame.height = 480;
+    frame.hasFrame = true;
+    history.append(frame);
+  }
+  etcap::NearEyePreviewFrame current;
+  current.jpeg = QByteArray("current");
+  current.sequence = 15;
+  current.steadySeconds = 15.0 / 30.0;
+  current.width = 640;
+  current.height = 480;
+  current.hasFrame = true;
+
+  const auto prior = history.framesBefore(current);
+  require(prior.size() == 14, "stability requires fourteen prior eye frames");
+  require(prior.front().sequence == 1 && prior.back().sequence == 14,
+          "history must exclude the current eye frame");
+
+  history.clear();
+  require(history.framesBefore(current).empty(),
+          "a calibration-point reset must clear prior eye frames");
+}
+
+void testCameraReconnectPolicyTargetsOnlyMissingStreams() {
+  require(!etcap::cameraStreamStalled(10.0, 11.99, 2.0),
+          "frames younger than the retry interval must keep streaming");
+  require(etcap::cameraStreamStalled(10.0, 12.0, 2.0),
+          "two seconds without a frame must trigger reconnection");
+  require(!etcap::cameraStreamStalled(10.0, 9.0, 2.0),
+          "a non-monotonic clock value must not trigger reconnection");
+}
+
+void testCameraSelectionTargetsExactPhysicalDevice() {
+  const etcap::CameraDeviceInfo first{"USB Camera", "", 0x0BDE, 0x8076, 1, 4};
+  const etcap::CameraDeviceInfo second{"USB Camera", "", 0x0BDE, 0x8076, 1, 5};
+  require(etcap::cameraDeviceKey(first) != etcap::cameraDeviceKey(second),
+          "camera selection keys must distinguish otherwise-identical devices by USB address");
+  etcap::CameraDeviceInfo restored;
+  require(etcap::cameraDeviceFromKey(etcap::cameraDeviceKey(second), &restored) &&
+              restored.product == second.product && restored.serial == second.serial &&
+              restored.vid == second.vid && restored.pid == second.pid &&
+              restored.bus == second.bus && restored.address == second.address,
+          "persisted camera selection keys must restore the complete physical identity");
+
+  CameraSpec preset{"Left Eye", "USB Camera", "", 0x0BDE, 0x8076, 640, 480, 24, 240, true, true, 2.0f};
+  preset.excludedDevices.emplace_back(9, 9);
+  CameraSpec selected = etcap::cameraSpecForDevice(preset, second, "Left Eye", true);
+  require(selected.product == second.product && selected.vid == second.vid && selected.pid == second.pid &&
+              selected.bus == second.bus && selected.address == second.address,
+          "manual selection must copy the exact physical device identity into the camera spec");
+  require(selected.width == 640 && selected.height == 480 && selected.actualFps == 240 && selected.rotate180,
+          "manual selection must preserve the near-eye role's stream mode and orientation");
+  require(selected.matchIndex == 0 && selected.excludedDevices.empty(),
+          "an exact manual selection must clear automatic-match offsets and exclusions");
+
+  const etcap::CameraDeviceInfo descriptorWithoutProduct{"", "SERIAL", 0x1234, 0x5678, 2, 3};
+  const CameraSpec productless =
+      etcap::cameraSpecForDevice(preset, descriptorWithoutProduct, "Scene", false);
+  require(productless.product.empty() && productless.vid == 0x1234 && productless.pid == 0x5678,
+          "manual selection must preserve an empty product descriptor and rely on exact USB identity");
+}
+
+void testBinocularAutomaticSelectionUsesDistinctMatchIndices() {
+  require(etcap::automaticEyeCameraMatchIndex(false, false) == 0 &&
+              etcap::automaticEyeCameraMatchIndex(true, false) == 1 &&
+              etcap::automaticEyeCameraMatchIndex(false, true) == 1 &&
+              etcap::automaticEyeCameraMatchIndex(true, true) == 0,
+          "automatic binocular selection must reverse the first and second camera IDs when swapped");
+
+  const etcap::CameraDeviceInfo id1{"USB 2.0 Camera", "SN0001", 0x0C45, 0x6366, 3, 6};
+  const etcap::CameraDeviceInfo id0{"USB 2.0 Camera", "SN0001", 0x0C45, 0x6366, 3, 5};
+  const std::vector<etcap::CameraDeviceInfo> devices{id1, id0};
+  CameraSpec spec{"Left Eye", "USB 2.0 Camera", "", 0x0C45, 0x6366, 640, 480, 30, 30};
+  spec.matchIndex = etcap::automaticEyeCameraMatchIndex(false, false);
+  const etcap::CameraDeviceInfo *left = etcap::cameraDeviceForSpec(devices, spec);
+  spec.matchIndex = etcap::automaticEyeCameraMatchIndex(true, false);
+  const etcap::CameraDeviceInfo *right = etcap::cameraDeviceForSpec(devices, spec);
+  require(left != nullptr && left->address == 5 && right != nullptr && right->address == 6,
+          "normal Lite routing must map sorted USB ID 0 to left and ID 1 to right");
+
+  spec.matchIndex = etcap::automaticEyeCameraMatchIndex(false, true);
+  left = etcap::cameraDeviceForSpec(devices, spec);
+  spec.matchIndex = etcap::automaticEyeCameraMatchIndex(true, true);
+  right = etcap::cameraDeviceForSpec(devices, spec);
+  require(left != nullptr && left->address == 6 && right != nullptr && right->address == 5,
+          "swapped Lite routing must map sorted USB ID 1 to left and ID 0 to right");
+}
+
+void testNearEyeGenerationGateRejectsPreResetWork() {
+  etcap::NearEyeGenerationGate gate;
+  const std::uint64_t preResetGeneration = gate.current();
+  gate.advance();
+
+  bool staleUpdateRan = false;
+  const bool accepted = gate.updateIfCurrent(
+      preResetGeneration, [&staleUpdateRan] { staleUpdateRan = true; });
+  require(!accepted && !staleUpdateRan,
+          "a pre-reset near-eye frame must not update the reset 3D model");
+}
+
+void testNearEyeGenerationGateOrdersResetAfterInFlightUpdate() {
+  etcap::NearEyeGenerationGate gate;
+  const std::uint64_t preResetGeneration = gate.current();
+  std::mutex testMutex;
+  std::condition_variable testCondition;
+  bool updateStarted = false;
+  bool releaseUpdate = false;
+  int modelState = 0;
+
+  std::thread updater([&] {
+    gate.updateIfCurrent(preResetGeneration, [&] {
+      std::unique_lock<std::mutex> lock(testMutex);
+      updateStarted = true;
+      testCondition.notify_all();
+      testCondition.wait(lock, [&releaseUpdate] { return releaseUpdate; });
+      modelState = 1;
+    });
+  });
+  {
+    std::unique_lock<std::mutex> lock(testMutex);
+    testCondition.wait(lock, [&updateStarted] { return updateStarted; });
+  }
+  std::thread resetter([&] {
+    gate.advance();
+    gate.withModelLock([&modelState] { modelState = 0; });
+  });
+  while (gate.current() == preResetGeneration) {
+    std::this_thread::yield();
+  }
+  {
+    std::lock_guard<std::mutex> lock(testMutex);
+    releaseUpdate = true;
+  }
+  testCondition.notify_all();
+
+  updater.join();
+  resetter.join();
+  require(modelState == 0,
+          "near-eye reset must run after an accepted in-flight 3D model update");
+}
+
+void testNearEyeRoiStabilityUsesPointZeroTwoMaximumChange() {
+  require(etcap::nearEyeRoiDiffStable(0.020),
+          "the ROI stability gate must accept the inclusive 0.020 boundary");
+  require(!etcap::nearEyeRoiDiffStable(0.020001),
+          "the ROI stability gate must reject maximum normalized change above 0.020");
+  require(!etcap::nearEyeRoiDiffStable(std::numeric_limits<double>::quiet_NaN()),
+          "the ROI stability gate must reject a non-finite maximum change");
+}
+
+void testNearEyeRoiStabilityDoesNotRequireValidPupilEllipse() {
+  etcap::NearEyePreviewResult result;
+  result.frame.hasFrame = true;
+  result.pupilDetected = true;
+  result.pupil.valid = false;
+  result.pupilRoi = QRect(20, 30, 96, 96);
+  result.stable = true;
+  result.stableSeconds = 0.50;
+  result.diffMeanNorm = 0.020;
+  result.diffMaxNorm = 0.020;
+
+  require(etcap::nearEyeRoiStabilityUsable(result),
+          "ROI stability must not depend on pupil ellipse validity or geometry");
+
+  result.pupilRoi = QRect();
+  require(!etcap::nearEyeRoiStabilityUsable(result),
+          "ROI stability must still require a valid near-eye image region");
+}
+
+void testLiteOperationAcceptsDirectMlOrCpuForEveryEnabledEyeChannel() {
+  const QString directMl = QStringLiteral("ONNX Runtime DirectML DML2 HighPerformance 1.24.4");
+  const QString cpu = QStringLiteral("OpenCV DNN CPU");
+  require(etcap::liteNearEyeProcessorsReady(false, true, directMl, false, {}),
+          "single-eye operation must accept a running DirectML processor");
+  require(etcap::liteNearEyeProcessorsReady(false, true, cpu, false, {}),
+          "single-eye operation must accept the CPU fallback backend");
+  require(!etcap::liteNearEyeProcessorsReady(true, true, directMl, false, {}),
+          "binocular operation must reject a stopped right-eye processor");
+  require(etcap::liteNearEyeProcessorsReady(true, true, directMl, true, cpu),
+          "binocular operation must accept a CPU fallback on either eye channel");
+  require(!etcap::liteNearEyeProcessorsReady(false, true, QStringLiteral("not_loaded"),
+                                             false, {}),
+          "operation must reject an unloaded inference backend");
+  require(etcap::liteNearEyeProcessorsReady(true, true, directMl, true, directMl),
+          "binocular operation must accept DirectML on both eye channels");
+}
+
+void testAutomaticCameraSelectionReportsMatchedPhysicalDevice() {
+  const etcap::CameraDeviceInfo secondEye{"USB Camera", "RIGHT", 0x0BDE, 0x8076, 2, 8};
+  const etcap::CameraDeviceInfo scene{"USB HDR Camera", "SCENE", 0x10BB, 0x2B08, 1, 4};
+  const etcap::CameraDeviceInfo firstEye{"USB Camera", "LEFT", 0x0BDE, 0x8076, 2, 7};
+  const std::vector<etcap::CameraDeviceInfo> devices{secondEye, scene, firstEye};
+
+  CameraSpec sceneSpec{"Scene", "USB Camera", "", 0x0EDC, 0x2B10, 1920, 1080, 30, 30};
+  const etcap::CameraDeviceInfo *matchedScene = etcap::cameraDeviceForSpec(devices, sceneSpec);
+  require(matchedScene != nullptr && matchedScene->serial == "SCENE",
+          "automatic scene selection must report the supported scene camera it will actually open");
+
+  CameraSpec leftSpec{"Left Eye", "USB Camera", "", 0x0BDE, 0x8076, 640, 480, 24, 240};
+  leftSpec.matchIndex = etcap::automaticEyeCameraMatchIndex(false);
+  const etcap::CameraDeviceInfo *matchedLeft = etcap::cameraDeviceForSpec(devices, leftSpec);
+  require(matchedLeft != nullptr && matchedLeft->serial == "LEFT",
+          "automatic left-eye selection must report the first matching physical camera");
+
+  CameraSpec rightSpec = leftSpec;
+  rightSpec.label = "Right Eye";
+  rightSpec.matchIndex = etcap::automaticEyeCameraMatchIndex(true);
+  const etcap::CameraDeviceInfo *matchedRight = etcap::cameraDeviceForSpec(devices, rightSpec);
+  require(matchedRight != nullptr && matchedRight->serial == "RIGHT",
+          "automatic right-eye selection must report the second matching physical camera");
+
+  rightSpec.matchIndex = 0;
+  rightSpec.excludedDevices.emplace_back(firstEye.bus, firstEye.address);
+  matchedRight = etcap::cameraDeviceForSpec(devices, rightSpec);
+  require(matchedRight != nullptr && matchedRight->serial == "RIGHT",
+          "automatic selection display must honor devices excluded by another assigned role");
+}
+
+void testCameraStreamProfilePolicy() {
+  const etcap::CameraStreamProfile profile{640, 480, 30, 30, false};
+  require(etcap::cameraStreamProfileValid(profile),
+          "a normal MJPEG profile with equal descriptor and actual rates must be valid");
+  require(etcap::cameraStreamProfileKey(profile) == QStringLiteral("mjpeg|640|480|30|30|0"),
+          "camera stream profiles need a stable persistence key");
+
+  etcap::CameraStreamProfile restored;
+  require(etcap::cameraStreamProfileFromKey(etcap::cameraStreamProfileKey(profile), &restored) &&
+              restored.width == 640 && restored.height == 480 && restored.descriptorFps == 30 &&
+              restored.actualFps == 30 && !restored.overrideInterval,
+          "a persisted camera stream profile must restore every capture parameter");
+  require(!etcap::cameraStreamProfileFromKey(QStringLiteral("mjpeg|640|480|30|240|0"), &restored) &&
+              !etcap::cameraStreamProfileFromKey(QStringLiteral("mjpeg|0|480|30|30|0"), &restored),
+          "invalid or internally inconsistent profile keys must be rejected");
+  require(etcap::cameraStreamProfileDisplayName(profile) ==
+              QStringLiteral("MJPEG · 640×480 @ 30 fps"),
+          "the device menu profile label must show format, dimensions, and rate");
+
+  CameraSpec preset{"Left Eye", "USB Camera", "", 0x0BDE, 0x8076, 640, 480, 24, 240, true, true, 2.0f};
+  const CameraSpec adapted = etcap::cameraSpecWithStreamProfile(preset, profile);
+  require(adapted.width == 640 && adapted.height == 480 && adapted.descriptorFps == 30 &&
+              adapted.actualFps == 30 && !adapted.overrideInterval && adapted.rotate180,
+          "applying a profile must change stream timing while preserving role orientation");
+
+  const etcap::CameraDeviceInfo ordinaryCamera{"USB 2.0 Camera", "SN0001", 0x0C45, 0x6366, 3, 21};
+  const etcap::CameraStreamProfile highSpeedOverride{640, 480, 24, 240, true};
+  require(!etcap::cameraStreamProfileAllowedForDevice(highSpeedOverride, ordinaryCamera),
+          "a persisted high-speed interval override must not be accepted for an arbitrary camera");
+  const etcap::CameraDeviceInfo originalEyeCamera{"USB Camera", "", 0x0BDE, 0x8076, 3, 22};
+  require(etcap::cameraStreamProfileAllowedForDevice(highSpeedOverride, originalEyeCamera),
+          "the verified original eye camera must retain its high-speed interval override");
+
+  const std::vector<etcap::CameraStreamProfile> freshPartialProfiles{{640, 480, 30, 30, false}};
+  const std::vector<etcap::CameraStreamProfile> cachedCompleteProfiles{
+      {640, 480, 30, 30, false}, {320, 240, 120, 120, false}};
+  const auto mergedProfiles =
+      etcap::mergedCameraStreamProfiles(freshPartialProfiles, cachedCompleteProfiles);
+  require(mergedProfiles.size() == 2 && mergedProfiles[0].width == 640 &&
+              mergedProfiles[1].actualFps == 120,
+          "a partial live refresh must retain cached profiles from temporarily busy subdevices");
+
+  const std::vector<etcap::CameraStreamProfile> arbitraryCameraProfiles{
+      {320, 240, 120, 120, false}, {640, 480, 30, 30, false}};
+  const etcap::CameraStreamProfile *recommended =
+      etcap::recommendedCameraStreamProfile(arbitraryCameraProfiles, preset);
+  require(recommended != nullptr && recommended->width == 640 && recommended->height == 480 &&
+              recommended->actualFps == 30,
+          "an arbitrary near-eye camera must prefer the role's resolution before a smaller high-rate mode");
+}
+
+void testConnectionBannerIdentifiesMissingCameras() {
+  require(etcap::missingCameraBannerText(false, true) ==
+              QStringLiteral("近眼相机未连接"),
+          "missing eye camera must be identified in the connection banner");
+  require(etcap::missingCameraBannerText(true, false) ==
+              QStringLiteral("前视相机未连接"),
+          "missing scene camera must be identified in the connection banner");
+  require(etcap::missingCameraBannerText(false, false) ==
+              QStringLiteral("设备未连接，请检查线缆"),
+          "a fully disconnected device must show the cable guidance banner");
+  require(etcap::missingCameraBannerText(true, true).isEmpty(),
+          "a successful camera connection must not show a banner");
+  require(etcap::missingCameraBannerText(true, false, true, true) ==
+              QStringLiteral("右近眼相机未连接"),
+          "binocular mode must identify a missing right-eye camera");
+  require(etcap::missingCameraBannerText(false, false, false, true) ==
+              QStringLiteral("设备未连接，请检查线缆"),
+          "the production banner must show cable guidance when every camera is missing");
+}
+
+void testCameraOperationsRequireBothLiveStreams() {
+  require(!etcap::cameraOperationAllowed(false, true),
+          "recording and calibration must be blocked when the eye camera is missing");
+  require(!etcap::cameraOperationAllowed(true, false),
+          "recording and calibration must be blocked when the scene camera is missing");
+  require(!etcap::cameraOperationAllowed(false, false),
+          "recording and calibration must be blocked when both cameras are missing");
+  require(etcap::cameraOperationAllowed(true, true),
+          "recording and calibration must be allowed when both streams are live");
+  require(etcap::cameraOperationConnectionMessage(false, true) ==
+              QStringLiteral("近眼相机未连接"),
+          "the operation gate must identify a missing eye camera");
+  require(etcap::cameraOperationConnectionMessage(true, false) ==
+              QStringLiteral("前视相机未连接"),
+          "the operation gate must identify a missing scene camera");
+  require(etcap::cameraOperationConnectionMessage(false, false) ==
+              QStringLiteral("设备未连接，请检查线缆"),
+          "the operation gate must show cable guidance when the device is disconnected");
+}
+
+void testRecordingSequenceResetInvalidatesReconnectSpanningSessions() {
+  require(etcap::recordingSequenceContinues(100, 101),
+          "an increasing UVC sequence must remain valid within a recording");
+  require(!etcap::recordingSequenceContinues(100, 1),
+          "a UVC sequence reset after reconnect must invalidate the recording session");
+  require(!etcap::recordingSequenceContinues(100, 100),
+          "a duplicate UVC sequence must invalidate the recording session");
+  require(etcap::recordingSequenceContinues(0xFFFFFFFFU, 0U),
+          "the natural 32-bit UVC sequence wrap must remain valid");
+}
+
+} // namespace
+
+int main() {
+  try {
+    testFilledMarkerDoesNotLeakBrushState();
+    testHighVisibilityGazeMarkerIsRedAndPreservesPainterState();
+    testOrganicGazeTrailUsesReferenceAdaptiveFilterAndWindow();
+    testOrganicHeatmapKeepsCurrentCenterDeepest();
+    testOrganicHeatmapWorstCaseFitsFrameBudget();
+    testMappedHighVisibilityGazeMarkerStaysInsideCenterCroppedViewport();
+    testNearEyeOverlayMapsSourceCenterToPreviewCenter();
+    testCompletedNearEyeFrameRemainsRenderableAfterNewCaptureArrives();
+    testNearEyeOverlayVisibilityFollowsDisplaySettings();
+    testNearEyeOverlayClipConfinesDrawingToPreview();
+    testNearEyeDetectionStatusReportsOnlyDetectionAndModelState();
+    testNearEyeGenerationGateRejectsPreResetWork();
+    testNearEyeGenerationGateOrdersResetAfterInFlightUpdate();
+    testLiteOperationAcceptsDirectMlOrCpuForEveryEnabledEyeChannel();
+    testCalibrationGazeQualityIgnoresModelConfidence();
+    testRealtimeGazeQualityDoesNotRequireCalibrationStability();
+    testNearEyeRoiStabilityUsesPointZeroTwoMaximumChange();
+    testNearEyeRoiStabilityDoesNotRequireValidPupilEllipse();
+    testNearEyeStabilityHistorySuppliesFourteenPriorFrames();
+    testCameraReconnectPolicyTargetsOnlyMissingStreams();
+    testCameraSelectionTargetsExactPhysicalDevice();
+    testBinocularAutomaticSelectionUsesDistinctMatchIndices();
+    testAutomaticCameraSelectionReportsMatchedPhysicalDevice();
+    testCameraStreamProfilePolicy();
+    testConnectionBannerIdentifiesMissingCameras();
+    testCameraOperationsRequireBothLiveStreams();
+    testRecordingSequenceResetInvalidatesReconnectSpanningSessions();
+  } catch (const std::exception &ex) {
+    qWarning("et_qt_overlay_tests failed: %s", ex.what());
+    return 1;
+  }
+  return 0;
+}
