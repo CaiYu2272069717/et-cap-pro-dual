@@ -85,7 +85,7 @@ Each recording session outputs:
 - `*.xdc`: Self-contained playback archive.
 - `Scene.mjpeg`, `Left Eye.mjpeg`, `Right Eye.mjpeg` + 13-column `*_timestamps.csv` (preserved alongside `.xdc`).
 - `data.csv`: 98-column scene-aligned gaze, 2D pupil, and 3D eye model output.
-- `session_meta.json`, `calibration_report.json` (+ `*-calibration-report.png`), and `quality_report.json`.
+- `session_meta.json`, `calibration_report.json` (+ `*-calibration-report.png`), `quality_report.json`, and self-contained visual `quality_report.html`.
 
 Run offline session audit (supports both loose CSV directories and `.xdc` archives):
 

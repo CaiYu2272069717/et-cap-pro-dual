@@ -24,10 +24,13 @@ using RecorderWriteStateCallback = std::function<void(uint32_t sequence, Recorde
 struct ChannelQualityStats {
   std::string channel, backend, grade = "FAIL";
   uint64_t frames = 0, sequence_missing_frames = 0, sequence_resets = 0;
+  uint64_t bytes_written = 0;
   double duration = 0, effective_fps = 0, expected_fps = 0, delivery_ratio = 0;
+  double dt_p50_ms = 0, dt_p95_ms = 0, dt_max_ms = 0;
   bool sequence_authoritative = false, write_integrity = false;
   uint64_t per_sec_min = 0, per_sec_max = 0, per_sec_deficit_frames = 0;
   uint64_t long_stall_count = 0, queue_overflow_drops = 0;
+  std::vector<uint32_t> fps_buckets;
 };
 
 class AsyncChannelRecorder {
@@ -126,5 +129,10 @@ bool writeSessionQualityReportJson(const std::filesystem::path &sessionDir, cons
                                    const std::string &backendName, const std::vector<ChannelQualityStats> &channels,
                                    const SessionUsabilityStats *usability,
                                    const CalibrationSummaryStats *calibration);
+
+bool writeSessionQualityReportHtml(const std::filesystem::path &sessionDir, const std::string &kitName,
+                                   const std::string &backendName, const std::vector<ChannelQualityStats> &channels,
+                                   const SessionUsabilityStats *usability = nullptr,
+                                   const CalibrationSummaryStats *calibration = nullptr);
 
 } // namespace etcap

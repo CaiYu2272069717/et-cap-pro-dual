@@ -46,8 +46,10 @@
 #include <QtCore/QSettings>
 #include <QtCore/QStringList>
 #include <QtCore/QTimer>
+#include <QtCore/QUrl>
 #include <QtGui/QCloseEvent>
 #include <QtGui/QCursor>
+#include <QtGui/QDesktopServices>
 #include <QtGui/QDragEnterEvent>
 #include <QtGui/QDragLeaveEvent>
 #include <QtGui/QDragMoveEvent>
@@ -3569,6 +3571,27 @@ private:
       refreshStatus();
       update();
     });
+
+    QAction *autoOpenReportAction = menu->addAction(QStringLiteral("录完自动在浏览器打开质量报告 (HTML)"));
+    autoOpenReportAction->setCheckable(true);
+    autoOpenReportAction->setChecked(autoOpenQualityReport_);
+    connect(autoOpenReportAction, &QAction::triggered, this, [this](bool checked) {
+      autoOpenQualityReport_ = checked;
+      actionFeedback_ = checked ? QStringLiteral("已开启：每次录完将自动打开 quality_report.html")
+                                : QStringLiteral("已关闭自动弹出（仍会自动保存 quality_report.html）");
+      update();
+    });
+
+    const QString lastHtml = recordingPath_.isEmpty()
+                                 ? QString()
+                                 : QDir(recordingPath_).filePath(QStringLiteral("quality_report.html"));
+    QAction *openLastReportAction = menu->addAction(QStringLiteral("查看最近一次质量报告 (HTML)"));
+    openLastReportAction->setEnabled(!lastHtml.isEmpty() && QFileInfo::exists(lastHtml));
+    connect(openLastReportAction, &QAction::triggered, this, [this, lastHtml] {
+      if (!lastHtml.isEmpty() && QFileInfo::exists(lastHtml)) {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(lastHtml));
+      }
+    });
   }
 
   void showKitSelectionMenu() {
@@ -6522,6 +6545,7 @@ private:
     } else if (cal.valid && cal.fit_rms_px > 0.0) {
       text += QStringLiteral(" · RMS %1px").arg(cal.fit_rms_px, 0, 'f', 1);
     }
+    text += QStringLiteral(" · 已生成 quality_report.html");
     return text;
   }
 
@@ -6730,6 +6754,9 @@ private:
         (void)etcap::writeSessionQualityReportJson(
             sessionDir, kitLabel, backendLabel, qualityStats, nullptr,
             calSummary.valid ? &calSummary : nullptr);
+        (void)etcap::writeSessionQualityReportHtml(
+            sessionDir, kitLabel, backendLabel, qualityStats, nullptr,
+            calSummary.valid ? &calSummary : nullptr);
       }
       recordAnalysisResultIfNew();
       QString closeError;
@@ -6773,10 +6800,19 @@ private:
             (void)etcap::writeSessionQualityReportJson(
                 sessionDir, kitLabel, backendLabel, qualityStats,
                 usability.available ? &usability : nullptr, nullptr);
+            (void)etcap::writeSessionQualityReportHtml(
+                sessionDir, kitLabel, backendLabel, qualityStats,
+                usability.available ? &usability : nullptr, nullptr);
           }
           packagingFeedback_ = formatSessionQualitySummary(qualityStats, usability, calSummary, true);
           packagingFeedbackElapsed_.restart();
           actionFeedback_ = packagingFeedback_;
+          if (autoOpenQualityReport_) {
+            const QString htmlPath = QDir(recordingPath_).filePath(QStringLiteral("quality_report.html"));
+            if (QFileInfo::exists(htmlPath)) {
+              QDesktopServices::openUrl(QUrl::fromLocalFile(htmlPath));
+            }
+          }
         } else {
           actionFeedback_ = QStringLiteral("原始录像未完整保存，原始文件与质量报告已保留");
         }
@@ -6793,6 +6829,10 @@ private:
                     const etcap::SessionUsabilityStats usability =
                         etcap::summarizeDataCsvUsability(session / "data.csv");
                     (void)etcap::writeSessionQualityReportJson(
+                        session, kitLabel, backendLabel, qualityStats,
+                        usability.available ? &usability : nullptr,
+                        calSummary.valid ? &calSummary : nullptr);
+                    (void)etcap::writeSessionQualityReportHtml(
                         session, kitLabel, backendLabel, qualityStats,
                         usability.available ? &usability : nullptr,
                         calSummary.valid ? &calSummary : nullptr);
@@ -6863,6 +6903,12 @@ private:
           readCalibrationSummaryFromDir(result.outputDirectory);
       packagingFeedback_ = formatSessionQualitySummary(
           lastRecordingQualityStats_, usability, calSummary, false);
+      if (autoOpenQualityReport_) {
+        const QString htmlPath = QDir(recordingPath_).filePath(QStringLiteral("quality_report.html"));
+        if (QFileInfo::exists(htmlPath)) {
+          QDesktopServices::openUrl(QUrl::fromLocalFile(htmlPath));
+        }
+      }
     } else {
       const QString retained = QString::fromStdWString(result.retainedSessionPath.wstring());
       qWarning("XDC packaging failed: %s", qPrintable(result.error));
@@ -6994,6 +7040,7 @@ private:
   bool liteHighFps_ = false;
   bool hardwareKitPinnedByUser_ = false;
   bool rawRecordingAllowed_ = false;
+  bool autoOpenQualityReport_ = false;
   bool recordingRawOnly_ = false;
   std::vector<etcap::ChannelQualityStats> lastRecordingQualityStats_;
   std::string lastRecordingKitLabel_;

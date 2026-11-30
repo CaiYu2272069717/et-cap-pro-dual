@@ -1,5 +1,6 @@
 #include "experience_window.h"
 #include "application_license.h"
+#include "async_recorder.hpp"
 #include "calibration_preparation_dialog.h"
 #include "camera_capture.h"
 #include "camera_selection_policy.h"
@@ -1817,6 +1818,73 @@ int main(int argc, char **argv) {
   }
   if (window.openRecordingForTest(settingsFile)) {
     return 317;
+  }
+  {
+    QTemporaryDir qdir;
+    if (!qdir.isValid()) {
+      return 318;
+    }
+    const std::filesystem::path dirPath(qdir.path().toStdWString());
+    {
+      QFile csvFile(qdir.filePath(QStringLiteral("data.csv")));
+      if (!csvFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return 319;
+      }
+      csvFile.write(
+          "frame_index,mapped_gaze_valid,pupil_detected,eye_model_valid,gaze_age_ms\n"
+          "0,1,\"1\",\"1\",22.5\n"
+          "1,0,\"0\",\"1\",35.0\n");
+      csvFile.close();
+    }
+    const etcap::SessionUsabilityStats u =
+        etcap::summarizeDataCsvUsability(dirPath / "data.csv");
+    if (!u.available || u.scene_frames != 2 || u.pupil_detected_frames != 1 ||
+        u.eye_model_valid_frames != 2 || u.mapped_gaze_valid_frames != 1) {
+      return 320;
+    }
+    etcap::ChannelQualityStats ch;
+    ch.channel = "Left Eye";
+    ch.backend = "dshow_native";
+    ch.grade = "PASS";
+    ch.frames = 2400;
+    ch.duration = 10.0;
+    ch.effective_fps = 240.0;
+    ch.expected_fps = 240.0;
+    ch.delivery_ratio = 1.0;
+    ch.per_sec_min = 239;
+    ch.per_sec_max = 241;
+    ch.dt_p50_ms = 0.05;
+    ch.dt_p95_ms = 16.0;
+    ch.dt_max_ms = 16.9;
+    ch.bytes_written = 40 * 1024 * 1024;
+    ch.write_integrity = true;
+    ch.fps_buckets = {240, 240, 239, 241, 240};
+    etcap::CalibrationSummaryStats cal;
+    cal.valid = true;
+    cal.model_id = "gaze_angles_quadratic";
+    cal.fit_mean_px = 12.5;
+    cal.fit_rms_px = 13.7;
+    cal.fit_max_px = 27.2;
+    cal.loocv_mean_px = 39.2;
+    cal.loocv_p95_px = 77.4;
+    cal.loocv_mean_deg = 1.57;
+    cal.loocv_p95_deg = 3.15;
+    if (!etcap::writeSessionQualityReportHtml(
+            dirPath, "pro-v1", "dshow_native", {ch}, &u, &cal)) {
+      return 321;
+    }
+    QFile htmlFile(qdir.filePath(QStringLiteral("quality_report.html")));
+    if (!htmlFile.open(QIODevice::ReadOnly)) {
+      return 322;
+    }
+    const QByteArray htmlBytes = htmlFile.readAll();
+    if (!htmlBytes.contains("OVERALL GRADE") ||
+        !htmlBytes.contains("PASS") ||
+        !htmlBytes.contains("<svg") ||
+        !htmlBytes.contains("1.57") ||
+        !htmlBytes.contains("50.0%")) {
+      return 323;
+    }
   }
   return 0;
 }
