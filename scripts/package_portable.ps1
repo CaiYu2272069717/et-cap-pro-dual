@@ -1,4 +1,4 @@
-param(
+﻿param(
   [string]$OutputDir = "",
   [string]$CondaPrefix = "D:\xdclab-env\env"
 )
@@ -188,11 +188,32 @@ function Make-PortableLaunch($extraArgs) {
 }
 
 Write-Bat (Join-Path $OutputDir "启动采集软件.bat") (Make-PortableLaunch "")
-Write-Bat (Join-Path $OutputDir "启动采集软件-ProV1.bat") (Make-PortableLaunch "--kit prov1")
-Write-Bat (Join-Path $OutputDir "启动采集软件-ProV2.bat") (Make-PortableLaunch "--kit prov2")
-Write-Bat (Join-Path $OutputDir "启动采集软件-Lite30.bat") (Make-PortableLaunch "--kit lite")
-Write-Bat (Join-Path $OutputDir "启动采集软件-Lite120.bat") (Make-PortableLaunch "--kit lite --lite-120fps")
-Write-Bat (Join-Path $OutputDir "启动采集软件-原片直录.bat") (Make-PortableLaunch "--allow-raw-record")
+
+$readmeLines = @(
+  '智能眼动仪采集系统（Windows 独立版）使用说明',
+  '====================================================',
+  '适用系统：Windows 10 / 11 x64（免安装 Conda / Qt / OpenCV / WinUSB 驱动，安装后即用）',
+  '',
+  '一、快速开始',
+  '1. 插上眼动仪 USB（保持 Windows 默认摄像头驱动即可，无需安装 WinUSB）。',
+  '2. 双击桌面【XDCLAB Eye Tracking】快捷方式（或安装目录中的【启动采集软件.bat】）即可自动识别并连接已接入的眼动仪套件（支持 Pro V2 / Pro V1 / 3-USB Lite 自动匹配）。',
+  '3. 如需切换多套件、开启 Lite 120fps 档位、开启免校准直录，或一键打开/自动弹出 HTML 质量报告，可在软件右侧第 4 个图标【相机设置】菜单中随时切换。',
+  '4. 首次在全新电脑上运行，可先运行【环境自检.bat】检查模型、GPU 推理与在线摄像头。',
+  '',
+  '二、录像与标定输出说明',
+  '默认保存目录：系统“视频\XDCLAB Eye Tracking\”（可在右侧【显示设置】中修改）。',
+  '- 校准会话目录：<机型>-<yyMMdd-HHmmss>-<序号>-c',
+  '- 录制会话目录：<机型>-<yyMMdd-HHmmss>-<序号>-r',
+  '每次录制完成自动输出：',
+  '- *.xdc                        ：一体化回放归档（可直接拖进“录像回放”页播放）',
+  '- *.mjpeg & *_timestamps.csv   ：原始无损视频流 + 13 列逐帧时间戳',
+  '- data.csv                     ：98 列逐帧场景 + 注视点 + 瞳孔/3D 眼球对齐数据',
+  '- session_meta.json            ：硬件/套件/模型元数据',
+  '- calibration_report.json/.png ：9 点标定拟合（RMS/MAX）与 LOOCV 交叉验证报告',
+  '- quality_report.json          ：机器可读质量报告',
+  '- quality_report.html          ：离线可视化数据质量体检报告（双击浏览器直接打开）'
+)
+[System.IO.File]::WriteAllText((Join-Path $OutputDir "使用说明.txt"), (($readmeLines -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
 
 Write-Bat (Join-Path $OutputDir "环境自检.bat") @(
   '@echo off',

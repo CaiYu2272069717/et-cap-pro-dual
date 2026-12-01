@@ -64,10 +64,8 @@ Use the convenience `.bat` launchers in the repo root (or `scripts\run_ui.ps1`):
 
 | Launcher / Command | Purpose |
 | :--- | :--- |
-| `启动采集软件.bat` | Auto-detect kit (`Pro V2 > Pro V1 > Lite`) |
-| `启动采集软件-ProV1.bat` / `-ProV2.bat` | Lock to Pro V1 (single right eye 240 fps) or Pro V2 (binocular 240 fps) |
-| `启动采集软件-Lite30.bat` / `-Lite120.bat` | Lock to 3-USB Lite 30 fps or 120 fps (1:1 center-crop undistortion) |
-| `启动采集软件-原片直录.bat` | Launch with `--allow-raw-record` (record raw streams without 9-point calibration) |
+| `启动采集软件.bat` | Unified launcher — automatically detects and connects the attached kit (`Pro V2 > Pro V1 > Lite`) |
+| `重新编译.bat` | Build Release targets via `scripts\build_windows.ps1` |
 | `运行双设备压测.bat` | Run native DirectShow multi-stream capture smoke & quality check |
 | `打包独立发布版.bat` / `打包安装程序EXE.bat` | Build standalone portable bundle (`dist\ET-Cap-Portable`) or Inno Setup `.exe` installer |
 

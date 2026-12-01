@@ -45,11 +45,6 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs 
 [Icons]
 Name: "{autodesktop}\XDCLAB Eye Tracking"; Filename: "{app}\app\et_cap_qt.exe"; WorkingDir: "{app}\app"; IconFilename: "{app}\app\et_cap_qt.exe"; Tasks: desktopicon
 Name: "{group}\XDCLAB Eye Tracking"; Filename: "{app}\app\et_cap_qt.exe"; WorkingDir: "{app}\app"; IconFilename: "{app}\app\et_cap_qt.exe"
-Name: "{group}\XDCLAB Eye Tracking (Pro V1 - 240fps)"; Filename: "{app}\app\et_cap_qt.exe"; Parameters: "--kit prov1"; WorkingDir: "{app}\app"; IconFilename: "{app}\app\et_cap_qt.exe"
-Name: "{group}\XDCLAB Eye Tracking (Pro V2 - 240fps)"; Filename: "{app}\app\et_cap_qt.exe"; Parameters: "--kit prov2"; WorkingDir: "{app}\app"; IconFilename: "{app}\app\et_cap_qt.exe"
-Name: "{group}\XDCLAB Eye Tracking (Lite 30fps)"; Filename: "{app}\app\et_cap_qt.exe"; Parameters: "--kit lite"; WorkingDir: "{app}\app"; IconFilename: "{app}\app\et_cap_qt.exe"
-Name: "{group}\XDCLAB Eye Tracking (Lite 120fps)"; Filename: "{app}\app\et_cap_qt.exe"; Parameters: "--kit lite --lite-120fps"; WorkingDir: "{app}\app"; IconFilename: "{app}\app\et_cap_qt.exe"
-Name: "{group}\XDCLAB Eye Tracking (Raw Recording)"; Filename: "{app}\app\et_cap_qt.exe"; Parameters: "--allow-raw-record"; WorkingDir: "{app}\app"; IconFilename: "{app}\app\et_cap_qt.exe"
 Name: "{group}\Environment Self-Check"; Filename: "{app}\环境自检.bat"; WorkingDir: "{app}"
 Name: "{group}\User Guide"; Filename: "{app}\使用说明.txt"; WorkingDir: "{app}"
 Name: "{group}\Uninstall XDCLAB Eye Tracking"; Filename: "{uninstallexe}"
