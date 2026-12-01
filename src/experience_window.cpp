@@ -21,6 +21,7 @@
 #include "near_eye_preview_sync.h"
 #include "pupil_labs_binocular_pipeline.h"
 #include "recording_analysis_writer.h"
+#include "recording_artifacts.h"
 #include "recording_packager.h"
 #include "recording_playback_data.h"
 #include "recording_playback_window.h"
@@ -1510,6 +1511,8 @@ public:
       calibrationTargetWindow_.finish();
       cancelCalibration();
     }
+    stopCalibrationRawRecording();
+    calibrationSessionDir_.clear();
     stopRecording();
     eyeChannelClassifierWorker_.cancelRound();
     stopNearEyeProcessor();
@@ -3169,7 +3172,11 @@ private:
     }
     if (kit == etcap::HardwareKit::Unknown) {
       hardwareKitPinnedByUser_ = false;
-      beginBackgroundDeviceRefresh(false);
+      if (deviceRefreshFuture_.valid()) {
+        ++deviceRefreshGeneration_;
+      } else {
+        beginBackgroundDeviceRefresh(false);
+      }
       actionFeedback_ = QStringLiteral("已开启套件自动识别");
       refreshStatus();
       update();
@@ -3219,8 +3226,7 @@ private:
       }
     }
     QString key = cameraSelectionKey(role);
-    if (!hardwareKitPinnedByUser_ && !developerMode_ && !cameraDevicesInjectedForTest_ &&
-        !key.isEmpty()) {
+    if (!hardwareKitPinnedByUser_ && !cameraDevicesInjectedForTest_ && !key.isEmpty()) {
       const auto *storedDevice = etcap::cameraDeviceForKey(cameraDevices_, key);
       if (storedDevice == nullptr || storedDevice->hardwareKit != activeHardwareKit_) {
         key.clear();
@@ -3276,9 +3282,10 @@ private:
     if (role == CameraRole::Scene) {
       selectedSpec = etcap::cameraSpecForDevice(std::move(preset), device, "Scene", false);
     } else {
+      const bool rotateEye180 = preset.rotate180;
       selectedSpec = etcap::cameraSpecForDevice(std::move(preset), device,
                                                 role == CameraRole::LeftEye ? "Left Eye" : "Right Eye",
-                                                role == CameraRole::LeftEye);
+                                                rotateEye180);
     }
 
     const auto available = cameraProfilesByDeviceKey_.constFind(key);
@@ -3885,7 +3892,8 @@ private:
       eyePreviewImage_ = nearEyeResult_.orientedFrame;
       eyePreviewSequence_ = nearEyeResult_.frame.sequence;
     } else {
-      refreshPreviewImage(eyeSnapshot_, eyePreviewImage_, eyePreviewSequence_, true);
+      refreshPreviewImage(eyeSnapshot_, eyePreviewImage_, eyePreviewSequence_,
+                          eye_.spec().rotate180);
     }
     if (binocularMode_ && rightNearEyeProcessorRunning_ &&
         etcap::nearEyeResultRenderable(rightNearEyeResult_.frame.hasFrame,
@@ -4210,7 +4218,12 @@ private:
       QStringList keys;
       for (const etcap::CameraDeviceInfo &device : cameraDevices_) {
         if (device.vid == etcap::kLiteEyeCameraVid && device.pid == etcap::kLiteEyeCameraPid) {
-          keys.push_back(etcap::cameraDeviceKey(device));
+          if (!device.dshowDevicePath.empty()) {
+            keys.push_back(QString::fromStdString(
+                etcap::canonicalDirectShowDevicePath(device.dshowDevicePath)));
+          } else {
+            keys.push_back(etcap::cameraDeviceKey(device));
+          }
         }
       }
       keys.sort(Qt::CaseInsensitive);
@@ -4705,6 +4718,8 @@ private:
   }
 
   void failCalibration(QString status) {
+    stopCalibrationRawRecording();
+    calibrationSessionDir_.clear();
     calibrationRunState_ = CalibrationRunState::Failed;
     calibrationStatusText_ = std::move(status);
     deactivateMappingForNewWearer();
@@ -4791,6 +4806,14 @@ private:
       }
     }
 
+    if (!demoMode_ && !calibrationStartAllowedForTest_) {
+      if (!startCalibrationRawRecording()) {
+        failCalibrationEyeModelFreeze(
+            QStringLiteral("无法创建校准录像文件，请检查保存位置后重试"));
+        return false;
+      }
+    }
+
     calibrationSamples_.clear();
     binocularCalibrationSamples_.clear();
     calibrationSamplesPerPoint_.fill(0);
@@ -4837,6 +4860,8 @@ private:
     if (!calibrationRunning()) {
       return;
     }
+    stopCalibrationRawRecording();
+    calibrationSessionDir_.clear();
     if (calibrationTargetWindow_.isVisible()) {
       calibrationTargetWindow_.finish();
     }
@@ -5206,6 +5231,7 @@ private:
   }
 
   void finishCalibration() {
+    stopCalibrationRawRecording();
     calibrationRunState_ = CalibrationRunState::Fitting;
     ++calibrationTransitionGeneration_;
     calibrationGapActive_ = false;
@@ -5268,7 +5294,9 @@ private:
       return;
     }
     const std::filesystem::path output =
-        createSessionOutputDirectory(etcap::SessionOutputKind::Calibration);
+        !calibrationSessionDir_.empty()
+            ? std::exchange(calibrationSessionDir_, {})
+            : createSessionOutputDirectory(etcap::SessionOutputKind::Calibration);
     if (output.empty() || !etcap::writeNinePointCalibrationResult(
             output, calibrationOutputModeName(), calibrationSamples_, calibrationComparison_,
             binocularMode_ ? &binocularGazeModel_ : nullptr, &error)) {
@@ -5737,12 +5765,13 @@ private:
     }
 
     if (result.pupilDetected) {
+      const QColor pupilColor = nearEyeOverlayColor(etcap::kNearEyePupilOverlayColorHex);
       const QRect &roi = result.pupilRoi;
       if (roi.width() > 0 && roi.height() > 0) {
         const QPointF topLeft = etcap::mapNearEyeSourcePoint(sourceRect, imageRect, roi.topLeft());
         const QPointF bottomRight = etcap::mapNearEyeSourcePoint(sourceRect, imageRect, roi.bottomRight());
         painter.save();
-        painter.setPen(QPen(nearEyeOverlayColor("#39d46a"), 1.0));
+        painter.setPen(QPen(pupilColor, etcap::kNearEyePupilRoiPenWidth));
         painter.setBrush(Qt::NoBrush);
         painter.drawRect(QRectF(topLeft, bottomRight).normalized());
         painter.restore();
@@ -5750,7 +5779,8 @@ private:
       etcap::drawNearEyeSourceEllipse(
           painter, sourceRect, imageRect, result.pupil.valid, result.pupil.cx,
           result.pupil.cy, result.pupil.majorRadius, result.pupil.minorRadius,
-          result.pupil.thetaRadians, QPen(nearEyeOverlayColor("#39d46a"), 1.5));
+          result.pupil.thetaRadians,
+          etcap::nearEyePupilOverlayPen(pupilColor, sourceRect, imageRect));
     }
 
     if (!result.eyeModelValid) {
@@ -6639,6 +6669,82 @@ private:
                                              prefix, QDateTime::currentDateTime(), kind);
   }
 
+  void writeSessionMetaForDirectory(const std::filesystem::path &session,
+                                    bool rawOnly) const {
+    auto makeMeta = [](const std::string &name, const CameraSpec &spec) {
+      etcap::SessionChannelMeta m;
+      m.channel = name;
+      m.vid = spec.vid;
+      m.pid = spec.pid;
+      m.width = spec.width;
+      m.height = spec.height;
+      m.expected_fps = spec.actualFps > 0 ? static_cast<double>(spec.actualFps) : 30.0;
+      m.rotate180 = spec.rotate180;
+      m.sequence_authoritative = (spec.backend == etcap::CaptureBackend::LibUvc);
+      m.backend = etcap::captureBackendName(spec.backend);
+      return m;
+    };
+    std::vector<etcap::SessionChannelMeta> channelMetas;
+    channelMetas.push_back(makeMeta("Scene", scene_.spec()));
+    channelMetas.push_back(makeMeta("Left Eye", eye_.spec()));
+    if (binocularMode_) {
+      channelMetas.push_back(makeMeta("Right Eye", rightEye_.spec()));
+    }
+    const std::string pupilModel =
+        etcap::pupilDetectorModelFileName(eye_.spec().cameraModel);
+    (void)etcap::writeSessionMetaJson(
+        session, etcap::hardwareKitName(activeHardwareKit_),
+        etcap::captureBackendName(scene_.spec().backend), pupilModel,
+        binocularMode_, rawOnly, channelMetas);
+  }
+
+  [[nodiscard]] bool startCalibrationRawRecording() {
+    stopCalibrationRawRecording();
+    calibrationSessionDir_.clear();
+    const std::filesystem::path session =
+        createSessionOutputDirectory(etcap::SessionOutputKind::Calibration);
+    if (session.empty()) {
+      return false;
+    }
+    const std::filesystem::path rawDir = session / etcap::kRawStreamsDirectoryName;
+    std::error_code rawDirError;
+    std::filesystem::create_directories(rawDir, rawDirError);
+    if (rawDirError) {
+      return false;
+    }
+    writeSessionMetaForDirectory(session, true);
+    const bool sceneOpened = scene_.startRecording(rawDir / "Scene.mjpeg");
+    const bool eyeOpened = eye_.startRecording(rawDir / "Left Eye.mjpeg");
+    const bool rightEyeOpened =
+        !binocularMode_ || rightEye_.startRecording(rawDir / "Right Eye.mjpeg");
+    if (!sceneOpened || !eyeOpened || !rightEyeOpened) {
+      scene_.stopRecording();
+      eye_.stopRecording();
+      rightEye_.stopRecording();
+      return false;
+    }
+    calibrationSessionDir_ = session;
+    calibrationRecordingActive_ = true;
+    return true;
+  }
+
+  void stopCalibrationRawRecording() {
+    if (!calibrationRecordingActive_) {
+      return;
+    }
+    scene_.finishRecordingInput();
+    eye_.finishRecordingInput();
+    if (binocularMode_) {
+      rightEye_.finishRecordingInput();
+    }
+    scene_.stopRecording();
+    eye_.stopRecording();
+    if (binocularMode_) {
+      rightEye_.stopRecording();
+    }
+    calibrationRecordingActive_ = false;
+  }
+
   [[nodiscard]] bool startRecording() {
     cancelRecordingWearerConfirmation();
     if (recordingStartFailureForTest_) {
@@ -6723,38 +6829,25 @@ private:
     }
 
     // Write standardized session_meta.json for dual-end & Python quality tooling.
-    {
-      auto makeMeta = [](const std::string &name, const CameraSpec &spec) {
-        etcap::SessionChannelMeta m;
-        m.channel = name;
-        m.vid = spec.vid;
-        m.pid = spec.pid;
-        m.width = spec.width;
-        m.height = spec.height;
-        m.expected_fps = spec.actualFps > 0 ? static_cast<double>(spec.actualFps) : 30.0;
-        m.rotate180 = spec.rotate180;
-        m.sequence_authoritative = (spec.backend == etcap::CaptureBackend::LibUvc);
-        m.backend = etcap::captureBackendName(spec.backend);
-        return m;
-      };
-      std::vector<etcap::SessionChannelMeta> channelMetas;
-      channelMetas.push_back(makeMeta("Scene", scene_.spec()));
-      channelMetas.push_back(makeMeta("Left Eye", eye_.spec()));
-      if (binocularMode_) {
-        channelMetas.push_back(makeMeta("Right Eye", rightEye_.spec()));
-      }
-      const std::string pupilModel =
-          etcap::pupilDetectorModelFileName(eye_.spec().cameraModel);
-      (void)etcap::writeSessionMetaJson(
-          session, etcap::hardwareKitName(activeHardwareKit_),
-          etcap::captureBackendName(scene_.spec().backend), pupilModel,
-          binocularMode_, rawOnly, channelMetas);
+    writeSessionMetaForDirectory(session, rawOnly);
+
+    const std::filesystem::path rawDir = session / etcap::kRawStreamsDirectoryName;
+    std::error_code rawDirError;
+    std::filesystem::create_directories(rawDir, rawDirError);
+    if (rawDirError) {
+      QString closeError;
+      (void)analysisWriter_.stop(&closeError);
+      closeError.clear();
+      (void)rightAnalysisWriter_.stop(&closeError);
+      recordingRawOnly_ = false;
+      actionFeedback_ = QStringLiteral("无法创建原始录像子目录，请检查保存位置后重试");
+      return false;
     }
 
-    const bool sceneOpened = scene_.startRecording(session / "Scene.mjpeg");
-    const bool eyeOpened = eye_.startRecording(session / "Left Eye.mjpeg");
+    const bool sceneOpened = scene_.startRecording(rawDir / "Scene.mjpeg");
+    const bool eyeOpened = eye_.startRecording(rawDir / "Left Eye.mjpeg");
     const bool rightEyeOpened =
-        !binocularMode_ || rightEye_.startRecording(session / "Right Eye.mjpeg");
+        !binocularMode_ || rightEye_.startRecording(rawDir / "Right Eye.mjpeg");
     if (!sceneOpened || !eyeOpened || !rightEyeOpened) {
       scene_.stopRecording();
       eye_.stopRecording();
@@ -7273,6 +7366,8 @@ private:
   QString selectedDriverDeviceKey_;
   QString outputRoot_;
   QString recordingPath_;
+  std::filesystem::path calibrationSessionDir_;
+  bool calibrationRecordingActive_ = false;
   QString packagingFeedback_;
   std::future<etcap::RecordingPackageResult> packagingFuture_;
   std::future<CameraDeviceRefreshResult> deviceRefreshFuture_;

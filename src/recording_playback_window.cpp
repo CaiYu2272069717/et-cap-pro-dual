@@ -173,13 +173,17 @@ public:
     const std::filesystem::path calibration =
         findRuntimeAsset("config/eye_fisheye_calibration.yaml");
     EyeFisheyeProfile profile;
-    liteEyeTransformConfigured =
-        loadEyeFisheyeProfile(calibration, EyeCameraRole::Left, &profile) &&
-        liteEyeTransform.configure(profile);
+    if (loadEyeFisheyeProfile(calibration, EyeCameraRole::Left, &profile)) {
+      liteEyeTransformConfigured = liteEyeTransform.configure(profile);
+      liteEye120TransformConfigured = liteEye120Transform.configure(
+          centerCroppedEyeFisheyeProfile(profile, cv::Size(320, 240)));
+    }
     EyeFisheyeProfile rightProfile;
-    rightLiteEyeTransformConfigured =
-        loadEyeFisheyeProfile(calibration, EyeCameraRole::Right, &rightProfile) &&
-        rightLiteEyeTransform.configure(rightProfile);
+    if (loadEyeFisheyeProfile(calibration, EyeCameraRole::Right, &rightProfile)) {
+      rightLiteEyeTransformConfigured = rightLiteEyeTransform.configure(rightProfile);
+      rightLiteEye120TransformConfigured = rightLiteEye120Transform.configure(
+          centerCroppedEyeFisheyeProfile(rightProfile, cv::Size(320, 240)));
+    }
     frameWorker = std::thread(&Impl::runFrameWorker, this);
   }
 
@@ -202,19 +206,22 @@ public:
   OrganicGazeHeatmapCache gazeHeatmapCache;
   QTimer timer;
   QElapsedTimer elapsed;
-  std::uint32_t rotatedEyeSequence = 0;
-  QImage rotatedEyeImage;
-  bool hasRotatedEyeImage = false;
-  std::uint32_t transformedEyeSequence = 0;
-  QImage transformedEyeImage;
-  bool hasTransformedEyeImage = false;
+  struct DisplayEyeCache {
+    std::uint32_t sequence = 0;
+    int rotationDegrees = -1;
+    QImage image;
+    bool valid = false;
+  };
+  DisplayEyeCache leftEyeDisplayCache;
+  DisplayEyeCache rightEyeDisplayCache;
   EyeFrameTransform liteEyeTransform;
   bool liteEyeTransformConfigured = false;
-  std::uint32_t transformedRightEyeSequence = 0;
-  QImage transformedRightEyeImage;
-  bool hasTransformedRightEyeImage = false;
+  EyeFrameTransform liteEye120Transform;
+  bool liteEye120TransformConfigured = false;
   EyeFrameTransform rightLiteEyeTransform;
   bool rightLiteEyeTransformConfigured = false;
+  EyeFrameTransform rightLiteEye120Transform;
+  bool rightLiteEye120TransformConfigured = false;
   double currentTimeSeconds = 0.0;
   bool playing = false;
   bool seeking = false;
@@ -332,9 +339,8 @@ public:
     currentTimeSeconds = 0.0;
     latestRequestedFrameTimeSeconds = 0.0;
     seeking = false;
-    hasRotatedEyeImage = false;
-    hasTransformedEyeImage = false;
-    hasTransformedRightEyeImage = false;
+    leftEyeDisplayCache = DisplayEyeCache{};
+    rightEyeDisplayCache = DisplayEyeCache{};
     gazeTrail.clear();
     gazeHeatmapCache.clear();
     updateGazeTrailForCurrentFrame(0.0);
@@ -450,6 +456,60 @@ public:
     }
   }
 
+  [[nodiscard]] const QImage *prepareDisplayEyeImage(
+      const PlaybackVideoFrame &videoFrame,
+      const PlaybackTrackingSample &tracking,
+      bool isRightEye,
+      DisplayEyeCache *cache) {
+    const int rotationDegrees = tracking.nearEyeInputRotationDegrees;
+    const bool wantRotate180 = rotationDegrees == 180;
+    const QString session = data != nullptr ? data->sessionName() : QString();
+    const bool isProSession = session.startsWith(QStringLiteral("pro-"), Qt::CaseInsensitive);
+    const bool isLiteSession = session.startsWith(QStringLiteral("lite-"), Qt::CaseInsensitive);
+
+    const EyeFrameTransform *fisheyeTransform = nullptr;
+    if (!isProSession) {
+      if (videoFrame.image.size() == QSize(640, 480)) {
+        const bool defaultLiteRotationMatches = wantRotate180 == !isRightEye;
+        if (isLiteSession || defaultLiteRotationMatches) {
+          if (isRightEye && rightLiteEyeTransformConfigured) {
+            fisheyeTransform = &rightLiteEyeTransform;
+          } else if (!isRightEye && liteEyeTransformConfigured) {
+            fisheyeTransform = &liteEyeTransform;
+          }
+        }
+      } else if (isLiteSession && videoFrame.image.size() == QSize(320, 240)) {
+        if (isRightEye && rightLiteEye120TransformConfigured) {
+          fisheyeTransform = &rightLiteEye120Transform;
+        } else if (!isRightEye && liteEye120TransformConfigured) {
+          fisheyeTransform = &liteEye120Transform;
+        }
+      }
+    }
+
+    if (fisheyeTransform == nullptr && !wantRotate180) {
+      return &videoFrame.image;
+    }
+
+    if (!cache->valid || cache->sequence != videoFrame.sequence ||
+        cache->rotationDegrees != rotationDegrees) {
+      QImage processed;
+      if (fisheyeTransform != nullptr) {
+        processed = fisheyeTransform->apply(videoFrame.image);
+        if (!processed.isNull() && fisheyeTransform->profile().rotate180 != wantRotate180) {
+          processed = processed.mirrored(true, true);
+        }
+      } else {
+        processed = videoFrame.image.mirrored(true, true);
+      }
+      cache->image = std::move(processed);
+      cache->sequence = videoFrame.sequence;
+      cache->rotationDegrees = rotationDegrees;
+      cache->valid = !cache->image.isNull();
+    }
+    return cache->valid ? &cache->image : &videoFrame.image;
+  }
+
   void togglePlayback() {
     if (!hasOpenRecording() || recordingDuration() <= 0.0) {
       return;
@@ -475,12 +535,13 @@ void drawNearEyeOverlays(QPainter &painter, const PlaybackTrackingSample &tracki
     return;
   }
   if (tracking.pupilDetected) {
+    const QColor pupilColor(kNearEyePupilOverlayColorHex);
     const QRect &roi = tracking.pupilRoi;
     if (roi.width() > 0 && roi.height() > 0) {
       const QPointF topLeft = mapNearEyeSourcePoint(sourceRect, imageRect, roi.topLeft());
       const QPointF bottomRight = mapNearEyeSourcePoint(sourceRect, imageRect, roi.bottomRight());
       painter.save();
-      painter.setPen(QPen(QColor("#39d46a"), 1.0));
+      painter.setPen(QPen(pupilColor, kNearEyePupilRoiPenWidth));
       painter.setBrush(Qt::NoBrush);
       painter.drawRect(QRectF(topLeft, bottomRight).normalized());
       painter.restore();
@@ -488,7 +549,8 @@ void drawNearEyeOverlays(QPainter &painter, const PlaybackTrackingSample &tracki
     drawNearEyeSourceEllipse(painter, sourceRect, imageRect, tracking.pupilValid,
                              tracking.pupilEllipse.cxPx, tracking.pupilEllipse.cyPx,
                              tracking.pupilEllipse.majorRadiusPx, tracking.pupilEllipse.minorRadiusPx,
-                             tracking.pupilEllipse.thetaRadians, QPen(QColor("#39d46a"), 1.5));
+                             tracking.pupilEllipse.thetaRadians,
+                             nearEyePupilOverlayPen(pupilColor, sourceRect, imageRect));
   }
 
   if (!tracking.eyeModelValid) {
@@ -738,26 +800,8 @@ void RecordingPlaybackWindow::paintEvent(QPaintEvent *event) {
 
   painter.fillRect(layout.eye, QColor("#050506"));
   if (impl_->frame.eye.valid && !impl_->frame.eye.image.isNull()) {
-    const QImage *displayEyeImage = &impl_->frame.eye.image;
-    if (impl_->liteEyeTransformConfigured && impl_->frame.eye.image.size() == QSize(640, 480)) {
-      if (!impl_->hasTransformedEyeImage ||
-          impl_->transformedEyeSequence != impl_->frame.eye.sequence) {
-        impl_->transformedEyeImage = impl_->liteEyeTransform.apply(impl_->frame.eye.image);
-        impl_->transformedEyeSequence = impl_->frame.eye.sequence;
-        impl_->hasTransformedEyeImage = !impl_->transformedEyeImage.isNull();
-      }
-      if (impl_->hasTransformedEyeImage) {
-        displayEyeImage = &impl_->transformedEyeImage;
-      }
-    } else if (impl_->frame.tracking.nearEyeInputRotationDegrees == 180) {
-      if (!impl_->hasRotatedEyeImage ||
-          impl_->rotatedEyeSequence != impl_->frame.eye.sequence) {
-        impl_->rotatedEyeImage = impl_->frame.eye.image.mirrored(true, true);
-        impl_->rotatedEyeSequence = impl_->frame.eye.sequence;
-        impl_->hasRotatedEyeImage = true;
-      }
-      displayEyeImage = &impl_->rotatedEyeImage;
-    }
+    const QImage *displayEyeImage = impl_->prepareDisplayEyeImage(
+        impl_->frame.eye, impl_->frame.tracking, false, &impl_->leftEyeDisplayCache);
     const QRectF eyeImageRect = fitImageRect(layout.eye, *displayEyeImage);
     const QRectF sourceRect(0.0, 0.0, displayEyeImage->width(), displayEyeImage->height());
     painter.save();
@@ -769,20 +813,8 @@ void RecordingPlaybackWindow::paintEvent(QPaintEvent *event) {
 
   if (impl_->frame.rightEye.valid && !impl_->frame.rightEye.image.isNull()) {
     painter.fillRect(layout.rightEye, QColor("#050506"));
-    const QImage *displayRightEyeImage = &impl_->frame.rightEye.image;
-    if (impl_->rightLiteEyeTransformConfigured &&
-        impl_->frame.rightEye.image.size() == QSize(640, 480)) {
-      if (!impl_->hasTransformedRightEyeImage ||
-          impl_->transformedRightEyeSequence != impl_->frame.rightEye.sequence) {
-        impl_->transformedRightEyeImage =
-            impl_->rightLiteEyeTransform.apply(impl_->frame.rightEye.image);
-        impl_->transformedRightEyeSequence = impl_->frame.rightEye.sequence;
-        impl_->hasTransformedRightEyeImage = !impl_->transformedRightEyeImage.isNull();
-      }
-      if (impl_->hasTransformedRightEyeImage) {
-        displayRightEyeImage = &impl_->transformedRightEyeImage;
-      }
-    }
+    const QImage *displayRightEyeImage = impl_->prepareDisplayEyeImage(
+        impl_->frame.rightEye, impl_->frame.rightTracking, true, &impl_->rightEyeDisplayCache);
     const QRectF rightEyeImageRect = fitImageRect(layout.rightEye, *displayRightEyeImage);
     const QRectF rightSourceRect(0.0, 0.0, displayRightEyeImage->width(),
                                  displayRightEyeImage->height());
@@ -940,9 +972,8 @@ void RecordingPlaybackWindow::closeEvent(QCloseEvent *event) {
   impl_->currentTimeSeconds = 0.0;
   impl_->latestRequestedFrameTimeSeconds = 0.0;
   impl_->seeking = false;
-  impl_->hasRotatedEyeImage = false;
-  impl_->hasTransformedEyeImage = false;
-  impl_->hasTransformedRightEyeImage = false;
+  impl_->leftEyeDisplayCache = Impl::DisplayEyeCache{};
+  impl_->rightEyeDisplayCache = Impl::DisplayEyeCache{};
   if (!impl_->hasFrameWork()) {
     impl_->framePollTimer.stop();
   }

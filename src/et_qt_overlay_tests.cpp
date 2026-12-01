@@ -633,6 +633,22 @@ void testAutomaticHardwareKitSelection() {
           "newly attached hardware must not preempt a still-connected kit");
   require(detect({v1Eye, v1Scene}, HardwareKit::OneToThreePro) == HardwareKit::ProV1,
           "select another ready kit after the active kit has been unplugged");
+  const etcap::CameraDeviceInfo liteEye1Upper{"", "same", 0x0C45, 0x6366, 1, 7, "LITE-EYE-1"};
+  require(detect({liteScene, liteEye1, liteEye1Upper}) == HardwareKit::Unknown,
+          "case-variant DirectShow device path must be treated as duplicate, not a second Lite eye");
+  CameraSpec dshowSpec;
+  dshowSpec.dshowDevicePath = "@device:pnp:LITE-EYE-1";
+  require(etcap::cameraDeviceMatchesSpec(liteEye1, dshowSpec),
+          "DirectShow device path matching must be case-insensitive and ignore @device:pnp: prefix");
+}
+
+void testNearEyePupilOverlayPenCompensatesForDownscale() {
+  const QPen pen = etcap::nearEyePupilOverlayPen(
+      QColor(etcap::kNearEyePupilOverlayColorHex),
+      QRectF(0.0, 0.0, 640.0, 480.0), QRectF(0.0, 0.0, 216.0, 162.0));
+  const qreal renderedWidth = pen.widthF() * (216.0 / 640.0);
+  require(renderedWidth >= 2.75 && renderedWidth <= 2.85,
+          "downscaled eye preview must keep a thick visible green pupil stroke");
 }
 
 void testCameraStreamProfilePolicy() {
@@ -752,6 +768,7 @@ int main(int argc, char **argv) {
     testOrganicHeatmapWorstCaseFitsFrameBudget();
     testMappedHighVisibilityGazeMarkerStaysInsideCenterCroppedViewport();
     testNearEyeOverlayMapsSourceCenterToPreviewCenter();
+    testNearEyePupilOverlayPenCompensatesForDownscale();
     testCompletedNearEyeFrameRemainsRenderableAfterNewCaptureArrives();
     testNearEyeOverlayVisibilityFollowsDisplaySettings();
     testNearEyeOverlayClipConfinesDrawingToPreview();

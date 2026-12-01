@@ -191,7 +191,8 @@ def _channel(root, name, meta, info, authoritative, fps_override, xdc_path=None,
     times, sequences, offsets, sizes = [], [], [], []
     byte_sum = overflow = errors = width = 0
     indices_ok, has_uvc = True, False
-    csv_path = root / (name + SUFFIX)
+    raw_dir = root / 'raw'
+    csv_path = (raw_dir / (name + SUFFIX)) if (raw_dir / (name + SUFFIX)).is_file() else (root / (name + SUFFIX))
     if csv_path.is_file():
         csv_stream = csv_path.open(encoding='utf-8-sig', newline='')
     elif xdc_path is not None and xdc_entries:
@@ -227,7 +228,7 @@ def _channel(root, name, meta, info, authoritative, fps_override, xdc_path=None,
 
     n = len(times)
     actual, aligned, sample_ok, framing_error = 0, True, bool(n), None
-    path = root / (name+'.mjpeg')
+    path = (raw_dir / (name + '.mjpeg')) if (raw_dir / (name + '.mjpeg')).is_file() else (root / (name + '.mjpeg'))
     file_bytes = path.stat().st_size
     samples = sorted(set(np.linspace(0, n-1, min(20,n), dtype=int).tolist()))
     if file_bytes:
@@ -320,8 +321,13 @@ def analyze_session(session_dir, sequence_authoritative=None, output=None, expec
     meta_path = root/'session_meta.json'
     meta = json.loads(meta_path.read_text(encoding='utf-8-sig')) if meta_path.exists() else {}
     infos = meta.get('channels', {})
+    raw_dir = root / 'raw'
+    raw_mjpegs = list(raw_dir.glob('*.mjpeg')) if raw_dir.is_dir() else []
+    raw_csvs = list(raw_dir.glob('*' + SUFFIX)) if raw_dir.is_dir() else []
     names = ({p.stem for p in root.glob('*.mjpeg')} |
+             {p.stem for p in raw_mjpegs} |
              {p.name[:-len(SUFFIX)] for p in root.glob('*'+SUFFIX)} |
+             {p.name[:-len(SUFFIX)] for p in raw_csvs} |
              {k[:-len(SUFFIX)] for k in xdc_entries if k.endswith(SUFFIX)} |
              set(infos))
     channels, reasons, spans = {}, [], {}

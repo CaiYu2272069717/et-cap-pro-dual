@@ -35,18 +35,23 @@ void writeReport(const QString &path) {
   require(image.save(path, "PNG"), "report fixture must save as PNG");
 }
 
-std::filesystem::path createSession(QTemporaryDir &root, const QString &name) {
+std::filesystem::path createSession(QTemporaryDir &root, const QString &name,
+                                    bool rawInSubfolder = true) {
   const QString directory = root.filePath(name);
-  require(QDir().mkpath(directory), "session directory must be created");
-  writeFile(directory + "/Scene.mjpeg", "scene");
-  writeFile(directory + "/Scene_timestamps.csv",
+  const QString rawDirectory =
+      rawInSubfolder ? (directory + QStringLiteral("/") +
+                        QString::fromLatin1(etcap::kRawStreamsDirectoryName))
+                     : directory;
+  require(QDir().mkpath(rawDirectory), "session raw directory must be created");
+  writeFile(rawDirectory + "/Scene.mjpeg", "scene");
+  writeFile(rawDirectory + "/Scene_timestamps.csv",
             "frame_index,callback_steady_seconds,wall_time_seconds,uvc_capture_time_seconds,sequence,"
             "sequence_delta,callback_dt_ms,capture_dt_ms,width,height,bytes,writer_queue_dropped_total\n"
             "0,10.000000,1,0,100,0,0,0,1920,1080,5,0\n");
-  writeFile(directory + "/Left Eye.mjpeg", "eye");
-  writeFile(directory + "/Left Eye_timestamps.csv", "frame_index,bytes\n0,3\n");
-  writeFile(directory + "/Right Eye.mjpeg", "right");
-  writeFile(directory + "/Right Eye_timestamps.csv", "frame_index,bytes\n0,5\n");
+  writeFile(rawDirectory + "/Left Eye.mjpeg", "eye");
+  writeFile(rawDirectory + "/Left Eye_timestamps.csv", "frame_index,bytes\n0,3\n");
+  writeFile(rawDirectory + "/Right Eye.mjpeg", "right");
+  writeFile(rawDirectory + "/Right Eye_timestamps.csv", "frame_index,bytes\n0,5\n");
   writeFile(directory + "/eye_tracking.csv",
             "eye_sequence,eye_steady_seconds,mapped_gaze_valid,mapped_gaze_u_px,"
             "mapped_gaze_v_px,mapping_source\n"
@@ -57,11 +62,8 @@ std::filesystem::path createSession(QTemporaryDir &root, const QString &name) {
   return std::filesystem::path(directory.toStdWString());
 }
 
-void testPackagesIntoSixFileOutputDirectory() {
-  QTemporaryDir root;
-  require(root.isValid(), "temporary root must be valid");
-  const std::filesystem::path session = createSession(root, QStringLiteral("recording"));
-  const etcap::RecordingPackageResult result = etcap::packageRecordingSession(session);
+void verifyPackagedSessionLayout(const std::filesystem::path &session,
+                                 const etcap::RecordingPackageResult &result) {
   require(result.ok, "complete session must package");
   require(std::filesystem::exists(result.xdcPath), "final XDC must exist");
   require(std::filesystem::exists(result.reportPath), "calibration report must exist");
@@ -75,40 +77,60 @@ void testPackagesIntoSixFileOutputDirectory() {
   const QStringList outputFiles =
       QDir(QString::fromStdWString(session.wstring()))
           .entryList(QDir::Files | QDir::NoDotAndDotDot, QDir::Name);
-  require(outputFiles.size() == 9 && outputFiles.contains(QStringLiteral("data.csv")) &&
+  require(outputFiles.size() == 3 && outputFiles.contains(QStringLiteral("data.csv")) &&
               outputFiles.contains(QStringLiteral("recording.xdc")) &&
-              outputFiles.contains(QStringLiteral("recording-calibration-report.png")) &&
-              outputFiles.contains(QStringLiteral("Scene.mjpeg")) &&
-              outputFiles.contains(QStringLiteral("Scene_timestamps.csv")) &&
-              outputFiles.contains(QStringLiteral("Left Eye.mjpeg")) &&
-              outputFiles.contains(QStringLiteral("Left Eye_timestamps.csv")) &&
-              outputFiles.contains(QStringLiteral("Right Eye.mjpeg")) &&
-              outputFiles.contains(QStringLiteral("Right Eye_timestamps.csv")),
-          "completed folder must contain XDC, scene/eye MJPEGs, timestamp CSVs, data CSV, and calibration report");
-  QFile scene(QString::fromStdWString((session / L"Scene.mjpeg").wstring()));
+              outputFiles.contains(QStringLiteral("recording-calibration-report.png")),
+          "completed folder root must contain XDC, data CSV, and calibration report without loose raw files");
+  const std::filesystem::path rawDir = session / etcap::kRawStreamsDirectoryName;
+  require(std::filesystem::is_directory(rawDir), "raw subfolder must exist");
+  const QStringList rawFiles =
+      QDir(QString::fromStdWString(rawDir.wstring()))
+          .entryList(QDir::Files | QDir::NoDotAndDotDot, QDir::Name);
+  require(rawFiles.size() == 6 &&
+              rawFiles.contains(QStringLiteral("Scene.mjpeg")) &&
+              rawFiles.contains(QStringLiteral("Scene_timestamps.csv")) &&
+              rawFiles.contains(QStringLiteral("Left Eye.mjpeg")) &&
+              rawFiles.contains(QStringLiteral("Left Eye_timestamps.csv")) &&
+              rawFiles.contains(QStringLiteral("Right Eye.mjpeg")) &&
+              rawFiles.contains(QStringLiteral("Right Eye_timestamps.csv")),
+          "raw subfolder must contain all scene/eye MJPEGs and timestamp CSVs");
+  QFile scene(QString::fromStdWString((rawDir / L"Scene.mjpeg").wstring()));
   require(scene.open(QIODevice::ReadOnly) && scene.readAll() == QByteArrayLiteral("scene"),
-          "original scene MJPEG bytes must be preserved");
-  QFile leftEye(QString::fromStdWString((session / L"Left Eye.mjpeg").wstring()));
+          "original scene MJPEG bytes must be preserved in raw subfolder");
+  QFile leftEye(QString::fromStdWString((rawDir / L"Left Eye.mjpeg").wstring()));
   require(leftEye.open(QIODevice::ReadOnly) && leftEye.readAll() == QByteArrayLiteral("eye"),
-          "left eye MJPEG bytes must be preserved");
-  QFile rightEye(QString::fromStdWString((session / L"Right Eye.mjpeg").wstring()));
+          "left eye MJPEG bytes must be preserved in raw subfolder");
+  QFile rightEye(QString::fromStdWString((rawDir / L"Right Eye.mjpeg").wstring()));
   require(rightEye.open(QIODevice::ReadOnly) && rightEye.readAll() == QByteArrayLiteral("right"),
-          "right eye MJPEG bytes must be preserved");
+          "right eye MJPEG bytes must be preserved in raw subfolder");
   QFile dataCsv(QString::fromStdWString((session / L"data.csv").wstring()));
   require(dataCsv.open(QIODevice::ReadOnly), "data CSV must exist");
   const QByteArray dataBytes = dataCsv.readAll();
   require(dataBytes.count('\n') == 2 && dataBytes.contains("0,100,10"),
           "data CSV must contain one row aligned to the scene frame");
-  require(std::filesystem::exists(session / L"Scene_timestamps.csv") &&
-              std::filesystem::exists(session / L"Left Eye_timestamps.csv") &&
-              std::filesystem::exists(session / L"Right Eye_timestamps.csv") &&
-              !std::filesystem::exists(session / L"eye_tracking.csv") &&
+  require(!std::filesystem::exists(session / L"eye_tracking.csv") &&
               !std::filesystem::exists(session / L"right_eye_tracking.csv") &&
               !std::filesystem::exists(session / L"active_mapping.json") &&
               !std::filesystem::exists(session / L"calibration_mapping_report.png"),
-          "timestamp CSVs must be preserved while temporary intermediates are removed");
+          "temporary intermediates must be removed");
   QString error;
   require(etcap::validateXdcArchive(result.xdcPath, &error), "final XDC must validate");
+}
+
+void testPackagesIntoSixFileOutputDirectory() {
+  QTemporaryDir root;
+  require(root.isValid(), "temporary root must be valid");
+  const std::filesystem::path session = createSession(root, QStringLiteral("recording"), true);
+  const etcap::RecordingPackageResult result = etcap::packageRecordingSession(session);
+  verifyPackagedSessionLayout(session, result);
+
+  QTemporaryDir legacyRoot;
+  require(legacyRoot.isValid(), "legacy temporary root must be valid");
+  const std::filesystem::path legacySession =
+      createSession(legacyRoot, QStringLiteral("recording"), false);
+  const etcap::RecordingPackageResult legacyResult =
+      etcap::packageRecordingSession(legacySession);
+  verifyPackagedSessionLayout(legacySession, legacyResult);
 }
 
 void testFailurePreservesSourceSession() {

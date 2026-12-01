@@ -38,6 +38,27 @@ inline QPointF mapNearEyeSourcePoint(const QRectF &sourceRect,
   return QPointF(x, y);
 }
 
+inline constexpr char kNearEyePupilOverlayColorHex[] = "#2eff6a";
+inline constexpr qreal kNearEyePupilRoiPenWidth = 1.5;
+inline constexpr qreal kNearEyePupilEllipsePreviewWidth = 2.8;
+
+[[nodiscard]] inline QPen nearEyePupilOverlayPen(const QColor &color,
+                                                 const QRectF &sourceRect,
+                                                 const QRectF &previewRect,
+                                                 qreal targetPreviewWidth = kNearEyePupilEllipsePreviewWidth,
+                                                 qreal minSourceWidth = 1.5) {
+  qreal sourceWidth = minSourceWidth;
+  if (nearEyeOverlayGeometryValid(sourceRect, previewRect) &&
+      std::isfinite(targetPreviewWidth) && targetPreviewWidth > 0.0) {
+    const qreal minScale = std::min(previewRect.width() / sourceRect.width(),
+                                    previewRect.height() / sourceRect.height());
+    if (minScale > 0.0) {
+      sourceWidth = std::max(minSourceWidth, targetPreviewWidth / minScale);
+    }
+  }
+  return QPen(color, sourceWidth, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+}
+
 inline void drawNearEyeSourceEllipse(QPainter &painter,
                                      const QRectF &sourceRect,
                                      const QRectF &previewRect,

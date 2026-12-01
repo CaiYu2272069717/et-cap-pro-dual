@@ -1,5 +1,7 @@
 #include "xdc_container.h"
 
+#include "recording_artifacts.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -114,9 +116,28 @@ QString pathString(const std::filesystem::path &path) {
   return QString::fromUtf8(utf8.data(), static_cast<int>(utf8.size()));
 }
 
+bool isRawStreamEntryName(const QByteArray &name) {
+  return name == QByteArrayLiteral("Scene.mjpeg") ||
+         name == QByteArrayLiteral("Scene_timestamps.csv") ||
+         name == QByteArrayLiteral("Left Eye.mjpeg") ||
+         name == QByteArrayLiteral("Left Eye_timestamps.csv") ||
+         name == QByteArrayLiteral("Right Eye.mjpeg") ||
+         name == QByteArrayLiteral("Right Eye_timestamps.csv");
+}
+
 std::filesystem::path pathFromName(const std::filesystem::path &directory,
                                    const QByteArray &name) {
-  return directory / std::filesystem::u8path(name.constData(), name.constData() + name.size());
+  const std::filesystem::path fileName =
+      std::filesystem::u8path(name.constData(), name.constData() + name.size());
+  if (isRawStreamEntryName(name)) {
+    const std::filesystem::path rawCandidate =
+        directory / kRawStreamsDirectoryName / fileName;
+    std::error_code rawError;
+    if (std::filesystem::is_regular_file(rawCandidate, rawError) && !rawError) {
+      return rawCandidate;
+    }
+  }
+  return directory / fileName;
 }
 
 constexpr std::array<quint32, 256> makeCrcTable() {
@@ -648,9 +669,10 @@ XdcWriteResult writeXdcArchive(const std::filesystem::path &sessionDirectory,
     return result;
   }
 
-  const std::filesystem::path rightEyeVideo = sessionDirectory / L"Right Eye.mjpeg";
+  const std::filesystem::path rightEyeVideo =
+      pathFromName(sessionDirectory, QByteArrayLiteral("Right Eye.mjpeg"));
   const std::filesystem::path rightEyeTimestamps =
-      sessionDirectory / L"Right Eye_timestamps.csv";
+      pathFromName(sessionDirectory, QByteArrayLiteral("Right Eye_timestamps.csv"));
   const bool hasRightEyeVideo = QFileInfo(pathString(rightEyeVideo)).isFile();
   const bool hasRightEyeTimestamps = QFileInfo(pathString(rightEyeTimestamps)).isFile();
   if (hasRightEyeVideo != hasRightEyeTimestamps) {

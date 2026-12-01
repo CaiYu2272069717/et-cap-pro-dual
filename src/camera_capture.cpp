@@ -117,12 +117,15 @@ std::vector<etcap::CameraDeviceInfo> enumerateDirectShowCameraDevices() {
   auto nativeDevices = etcap::enumerateNativeDirectShowDevices();
   std::sort(nativeDevices.begin(), nativeDevices.end(),
             [](const etcap::NativeDirectShowDevice &a, const etcap::NativeDirectShowDevice &b) {
-              return std::tie(a.vid, a.pid, a.devicePath) < std::tie(b.vid, b.pid, b.devicePath);
+              const std::string pathA = etcap::canonicalDirectShowDevicePath(a.devicePath);
+              const std::string pathB = etcap::canonicalDirectShowDevicePath(b.devicePath);
+              return std::tie(a.vid, a.pid, pathA) < std::tie(b.vid, b.pid, pathB);
             });
   int address = 1;
   for (const auto &dev : nativeDevices) {
     if (!etcap::isKnownGlassesDevice(dev.vid, dev.pid) || dev.devicePath.empty() ||
-        (!result.empty() && result.back().dshowDevicePath == dev.devicePath)) {
+        (!result.empty() &&
+         etcap::sameDirectShowDevicePath(result.back().dshowDevicePath, dev.devicePath))) {
       continue;
     }
     etcap::CameraDeviceInfo info;

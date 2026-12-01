@@ -16,6 +16,25 @@ namespace etcap {
 
 inline constexpr bool kLiteDefaultEyeChannelsSwapped = true;
 
+inline std::string canonicalDirectShowDevicePath(std::string path) {
+  for (char &ch : path) {
+    if (ch >= 'A' && ch <= 'Z') {
+      ch = static_cast<char>(ch + ('a' - 'A'));
+    }
+  }
+  for (const char *prefix : {"@device:pnp:", "@device_pnp_"}) {
+    if (path.compare(0, 12, prefix) == 0) {
+      return path.substr(12);
+    }
+  }
+  return path;
+}
+
+inline bool sameDirectShowDevicePath(const std::string &first, const std::string &second) {
+  return !first.empty() && !second.empty() &&
+         canonicalDirectShowDevicePath(first) == canonicalDirectShowDevicePath(second);
+}
+
 // Match the expected USB topology, not camera names or the order Windows enumerates them.
 // An already selected, still complete kit takes precedence over newly attached kits.
 inline HardwareKit autoSelectHardwareKit(const std::vector<CameraDeviceInfo> &devices,
@@ -33,7 +52,9 @@ inline HardwareKit autoSelectHardwareKit(const std::vector<CameraDeviceInfo> &de
     }
     if (firstLiteEye == nullptr) {
       firstLiteEye = &device;
-    } else if (device.dshowDevicePath != firstLiteEye->dshowDevicePath ||
+    } else if ((!device.dshowDevicePath.empty() && !firstLiteEye->dshowDevicePath.empty() &&
+                !sameDirectShowDevicePath(device.dshowDevicePath, firstLiteEye->dshowDevicePath)) ||
+               (device.dshowDevicePath.empty() != firstLiteEye->dshowDevicePath.empty()) ||
                (device.dshowDevicePath.empty() &&
                 std::tie(device.bus, device.address) !=
                     std::tie(firstLiteEye->bus, firstLiteEye->address))) {
@@ -71,7 +92,7 @@ inline bool isSupportedSceneCamera(const CameraDeviceInfo &device) {
 
 inline bool cameraDeviceMatchesSpec(const CameraDeviceInfo &device, const CameraSpec &spec) {
   if (!spec.dshowDevicePath.empty() && !device.dshowDevicePath.empty()) {
-    return device.dshowDevicePath == spec.dshowDevicePath;
+    return sameDirectShowDevicePath(device.dshowDevicePath, spec.dshowDevicePath);
   }
   if (spec.hardwareKit != HardwareKit::Unknown &&
       device.hardwareKit != HardwareKit::Unknown &&

@@ -1,5 +1,7 @@
 #include "scene_gaze_export.h"
 
+#include "recording_artifacts.h"
+
 #include <cmath>
 #include <cstdint>
 #include <fstream>
@@ -490,7 +492,15 @@ SceneGazeExportResult writeSceneGazeCsv(const std::filesystem::path &sessionDire
   const std::filesystem::path partialPath = sessionDirectory / kPartialName;
   PartialGuard partialGuard(partialPath);
 
-  CsvReader sceneReader(sessionDirectory / kSceneTimestampsName);
+  const std::filesystem::path rawSceneTimestampsPath =
+      sessionDirectory / kRawStreamsDirectoryName / kSceneTimestampsName;
+  std::error_code rawTimestampsError;
+  const std::filesystem::path sceneTimestampsPath =
+      (std::filesystem::is_regular_file(rawSceneTimestampsPath, rawTimestampsError) &&
+       !rawTimestampsError)
+          ? rawSceneTimestampsPath
+          : (sessionDirectory / kSceneTimestampsName);
+  CsvReader sceneReader(sceneTimestampsPath);
   QString error;
   if (!sceneReader.open(&error)) {
     setError(&result, error);

@@ -630,6 +630,91 @@ void testCancelPendingOpenSuppressesItsCompletion() {
           "the cancelled asynchronous result must be reaped for a later open");
 }
 
+void testProV1AndProV2EyeOrientationMatchesRecordedRotation() {
+  QTemporaryDir temporaryDirectory;
+  require(temporaryDirectory.isValid(), "temporary directory must be valid");
+  const QString sessionPath = temporaryDirectory.filePath(QStringLiteral("pro-261201-120000-0001-r"));
+  require(QDir().mkpath(sessionPath), "pro fixture session directory must be created");
+
+  QImage splitImage(640, 480, QImage::Format_RGB32);
+  splitImage.fill(QColor(220, 20, 20));
+  for (int y = 240; y < 480; ++y) {
+    for (int x = 0; x < 640; ++x) {
+      splitImage.setPixelColor(x, y, QColor(20, 20, 220));
+    }
+  }
+  QByteArray splitJpeg;
+  QBuffer splitBuffer(&splitJpeg);
+  require(splitBuffer.open(QIODevice::WriteOnly), "split JPEG buffer must open");
+  require(splitImage.save(&splitBuffer, "JPG", 95), "split image must encode as JPEG");
+
+  const QByteArray sceneFrame = jpeg(QColor("#101010"));
+  writeFile(QDir(sessionPath).filePath(QStringLiteral("Scene.mjpeg")), sceneFrame);
+  writeFile(QDir(sessionPath).filePath(QStringLiteral("Scene_timestamps.csv")),
+            QStringLiteral("callback_steady_seconds,sequence,width,height,bytes\n100.000,10,4,3,%1\n")
+                .arg(sceneFrame.size())
+                .toUtf8());
+  writeFile(QDir(sessionPath).filePath(QStringLiteral("Left Eye.mjpeg")), splitJpeg);
+  writeFile(QDir(sessionPath).filePath(QStringLiteral("Left Eye_timestamps.csv")),
+            QStringLiteral("callback_steady_seconds,sequence,width,height,bytes\n100.000,200,640,480,%1\n")
+                .arg(splitJpeg.size())
+                .toUtf8());
+
+  QString proV1Tracking = trackingHeaders(false).join(',') + '\n';
+  {
+    QHash<QString, QString> values;
+    values.insert(QStringLiteral("eye_sequence"), QStringLiteral("200"));
+    values.insert(QStringLiteral("eye_steady_seconds"), QStringLiteral("100.000"));
+    values.insert(QStringLiteral("eye_width_px"), QStringLiteral("640"));
+    values.insert(QStringLiteral("eye_height_px"), QStringLiteral("480"));
+    values.insert(QStringLiteral("near_eye_input_rotation_degrees"), QStringLiteral("0"));
+    values.insert(QStringLiteral("raw_left_eye_persisted"), QStringLiteral("1"));
+    values.insert(QStringLiteral("raw_left_eye_recording_status"), QStringLiteral("persisted"));
+    values.insert(QStringLiteral("pupil_detected"), QStringLiteral("0"));
+    values.insert(QStringLiteral("pupil_valid"), QStringLiteral("0"));
+    values.insert(QStringLiteral("eye_model_valid"), QStringLiteral("0"));
+    values.insert(QStringLiteral("eye_model_status"), QStringLiteral("not_run"));
+    values.insert(QStringLiteral("projected_sphere_valid"), QStringLiteral("0"));
+    values.insert(QStringLiteral("projected_ellipse_valid"), QStringLiteral("0"));
+    values.insert(QStringLiteral("mapping_model"), QStringLiteral("MapT6"));
+    values.insert(QStringLiteral("mapped_gaze_valid"), QStringLiteral("0"));
+    QStringList row;
+    for (const QString &header : trackingHeaders(false)) {
+      row.push_back(values.value(header));
+    }
+    proV1Tracking += row.join(',') + '\n';
+  }
+  writeFile(QDir(sessionPath).filePath(QStringLiteral("eye_tracking.csv")), proV1Tracking.toUtf8());
+  writeFile(QDir(sessionPath).filePath(QStringLiteral("active_mapping.json")), QByteArray("{}\n"));
+
+  const QString archivePath = temporaryDirectory.filePath(QStringLiteral("pro-v1.xdc"));
+  const etcap::XdcWriteResult writeResult =
+      etcap::writeXdcArchive(sessionPath.toStdWString(), archivePath.toStdWString());
+  require(writeResult.ok, "Pro V1 fixture must package into XDC");
+
+  etcap::RecordingPlaybackWindow window;
+  window.resize(1152, 700);
+  QString error;
+  require(window.openRecording(archivePath.toStdWString(), &error),
+          "Pro V1 XDC must open in playback window");
+  window.show();
+  QCoreApplication::processEvents();
+
+  const QImage rendered = window.grab().toImage();
+  const qreal dpr = rendered.devicePixelRatio();
+  const QRectF eyeRect = window.eyeRectForTest();
+  const QColor topColor = rendered.pixelColor(
+      qRound(eyeRect.center().x() * dpr),
+      qRound((eyeRect.top() + eyeRect.height() * 0.25) * dpr));
+  const QColor bottomColor = rendered.pixelColor(
+      qRound(eyeRect.center().x() * dpr),
+      qRound((eyeRect.top() + eyeRect.height() * 0.75) * dpr));
+  require(topColor.red() > 160 && topColor.blue() < 80 &&
+              bottomColor.blue() > 160 && bottomColor.red() < 80,
+          "Pro V1 640x480 eye recording with rotation=0 must remain upright and not be inverted by Lite transform");
+  window.close();
+}
+
 void testCloseCancelsAnInFlightAsyncOpen() {
   QTemporaryDir temporaryDirectory;
   const std::filesystem::path archivePath = createPlaybackFixture(&temporaryDirectory);
@@ -665,6 +750,7 @@ int main(int argc, char **argv) {
     testPlaybackAppliesTheSharedDarkWindowChrome();
     testSeekPlayPauseEndAndBadReplacement();
     testRotatedRawEyeKeepsAnalysisOverlayCoordinates();
+    testProV1AndProV2EyeOrientationMatchesRecordedRotation();
     testMappedGazeSurvivesAnUnjoinableNearEyeRow();
     testCloseCleansPlaybackState();
     testRapidSeekDiscardsAnObsoleteBackgroundFrame();

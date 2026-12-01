@@ -123,19 +123,41 @@ private:
 
 QString cleanupSessionIntermediates(const std::filesystem::path &sessionDirectory) {
   QStringList failures;
+  const std::filesystem::path rawDirectory = sessionDirectory / kRawStreamsDirectoryName;
   for (const char *name : kSessionFiles) {
     const QString fileName = QString::fromLatin1(name);
-    // Preserve raw MJPEG streams AND loose 13-col timestamp CSVs so dual-end
-    // Python quality analyzers and offline pipelines work directly on the folder.
-    if (fileName == QStringLiteral("Scene.mjpeg") ||
+    const std::filesystem::path path = sessionDirectory / name;
+    const bool isRawStream =
+        fileName == QStringLiteral("Scene.mjpeg") ||
         fileName == QStringLiteral("Left Eye.mjpeg") ||
         fileName == QStringLiteral("Right Eye.mjpeg") ||
         fileName == QStringLiteral("Scene_timestamps.csv") ||
         fileName == QStringLiteral("Left Eye_timestamps.csv") ||
-        fileName == QStringLiteral("Right Eye_timestamps.csv")) {
+        fileName == QStringLiteral("Right Eye_timestamps.csv");
+    if (isRawStream) {
+      // Preserve raw MJPEG streams AND 13-col timestamp CSVs inside the raw/
+      // subfolder so the session root stays clean while offline pipelines still
+      // have full raw access. Move any legacy root-level raw files into raw/.
+      std::error_code existsError;
+      if (std::filesystem::exists(path, existsError) && !existsError) {
+        std::error_code dirError;
+        std::filesystem::create_directories(rawDirectory, dirError);
+        if (dirError) {
+          failures.push_back(QString::fromStdWString(path.wstring()));
+          continue;
+        }
+        const std::filesystem::path rawTarget = rawDirectory / name;
+        std::error_code targetExistsError;
+        if (!std::filesystem::exists(rawTarget, targetExistsError) && !targetExistsError) {
+          std::error_code moveError;
+          std::filesystem::rename(path, rawTarget, moveError);
+          if (moveError) {
+            failures.push_back(QString::fromStdWString(path.wstring()));
+          }
+        }
+      }
       continue;
     }
-    const std::filesystem::path path = sessionDirectory / name;
     std::error_code error;
     if (std::filesystem::exists(path, error) && !error && !std::filesystem::remove(path, error)) {
       failures.push_back(QString::fromStdWString(path.wstring()));

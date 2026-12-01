@@ -70,6 +70,7 @@ public:
   [[nodiscard]] bool open(const std::filesystem::path &path, QString *error = nullptr);
   void close();
   [[nodiscard]] bool isOpen() const noexcept;
+  [[nodiscard]] QString sessionName() const;
   [[nodiscard]] double durationSeconds() const noexcept;
   [[nodiscard]] PlaybackFrame frameAt(double seconds, QString *error = nullptr);
   [[nodiscard]] PlaybackFrame representativeFrame(

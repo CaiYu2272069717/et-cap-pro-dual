@@ -781,6 +781,13 @@ bool RecordingPlaybackData::isOpen() const noexcept {
   return impl_ != nullptr && impl_->archive.isOpen();
 }
 
+QString RecordingPlaybackData::sessionName() const {
+  if (!isOpen()) {
+    return {};
+  }
+  return impl_->archive.manifest().value(QStringLiteral("session_name")).toString();
+}
+
 double RecordingPlaybackData::durationSeconds() const noexcept {
   return isOpen() ? impl_->duration : 0.0;
 }
