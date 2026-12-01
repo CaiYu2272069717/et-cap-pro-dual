@@ -398,12 +398,14 @@ std::vector<CameraDeviceInfo> enumerateCameraDevices() {
     return enumerateLibUvcCameraDevices();
   }
 #ifdef _WIN32
-  auto directShowDevices = enumerateDirectShowCameraDevices();
-  if (!directShowDevices.empty() || requested == "dshow_native") {
-    return directShowDevices;
-  }
-#endif
+  // On Windows, DirectShow native capture is the primary backend for all usbvideo
+  // kits (Lite, Pro V1, Pro V2). Never fall back blindly to libuvc when DirectShow
+  // returns empty (e.g. during USB hot-plug while usbvideo is still registering),
+  // because libusb lists usbvideo devices that libuvc cannot open.
+  return enumerateDirectShowCameraDevices();
+#else
   return enumerateLibUvcCameraDevices();
+#endif
 }
 
 std::vector<CameraStreamProfile> enumerateCameraStreamProfiles(const CameraDeviceInfo &device) {

@@ -2836,7 +2836,20 @@ private:
         deactivateMappingForNewWearer();
         observeEyeChannelHardwareConnection();
       }
-      actionFeedback_ = QStringLiteral("等待设备连接，请插好同一套眼镜的所有摄像头");
+      if (!cameraDevices_.empty()) {
+        QStringList ids;
+        for (const auto &dev : cameraDevices_) {
+          ids.push_back(QStringLiteral("%1:%2")
+                            .arg(dev.vid, 4, 16, QLatin1Char('0'))
+                            .arg(dev.pid, 4, 16, QLatin1Char('0'))
+                            .toUpper());
+        }
+        actionFeedback_ = QStringLiteral("已检测到 %1 路相机 (%2)，请插齐同一套眼镜的全部摄像头")
+                              .arg(cameraDevices_.size())
+                              .arg(ids.join(QStringLiteral(", ")));
+      } else {
+        actionFeedback_ = QStringLiteral("等待设备连接，请插好同一套眼镜的所有摄像头");
+      }
       return;
     }
 

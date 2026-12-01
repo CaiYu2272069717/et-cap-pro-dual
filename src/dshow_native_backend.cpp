@@ -11,11 +11,11 @@
 #include <atomic>
 #include <charconv>
 #include <cmath>
-#include <future>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 namespace etcap {
@@ -50,8 +50,20 @@ void check(HRESULT hr, const char *step) {
 }
 
 struct Apartment {
-  Apartment() { check(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "CoInitializeEx"); }
-  ~Apartment() { CoUninitialize(); }
+  bool shouldUninitialize = false;
+  Apartment() {
+    const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (SUCCEEDED(hr)) {
+      shouldUninitialize = true;
+    } else if (hr != RPC_E_CHANGED_MODE) {
+      check(hr, "CoInitializeEx");
+    }
+  }
+  ~Apartment() {
+    if (shouldUninitialize) {
+      CoUninitialize();
+    }
+  }
   Apartment(const Apartment &) = delete;
   Apartment &operator=(const Apartment &) = delete;
 };
@@ -207,15 +219,29 @@ private:
 } // namespace
 
 std::vector<NativeDirectShowDevice> enumerateNativeDirectShowDevices() {
+  std::vector<NativeDirectShowDevice> devices;
+  std::string failure;
   try {
-    // Qt's UI thread may already be STA. Do not change or borrow its apartment.
-    return std::async(std::launch::async, [] {
-      Apartment apartment;
-      std::vector<NativeDirectShowDevice> devices;
-      visitDevices([&](IMoniker *, const auto &d) { devices.push_back(d); });
-      return devices;
-    }).get();
-  } catch (const std::exception &) { return {}; }
+    // Use a dedicated OS thread (not std::async's Windows thread pool, whose
+    // workers may already be STA-initialized by Qt/Shell/DirectML).
+    std::thread worker([&devices, &failure] {
+      try {
+        Apartment apartment;
+        visitDevices([&](IMoniker *, const auto &d) { devices.push_back(d); });
+      } catch (const std::exception &e) {
+        failure = e.what();
+      } catch (...) {
+        failure = "unknown DirectShow enumeration exception";
+      }
+    });
+    worker.join();
+  } catch (const std::exception &e) {
+    failure = e.what();
+  }
+  if (!failure.empty()) {
+    OutputDebugStringA(("ETCAP enumerateNativeDirectShowDevices failed: " + failure + "\n").c_str());
+  }
+  return devices;
 }
 
 struct NativeDirectShowBackend::State {
