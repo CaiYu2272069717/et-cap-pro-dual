@@ -30,7 +30,7 @@ void CalibrationTargetWindow::begin(QScreen *screen) {
 }
 
 void CalibrationTargetWindow::showPoint(int pointIndex, const QPointF &normalized) {
-  pointIndex_ = std::clamp(pointIndex, 1, 9);
+  pointIndex_ = std::clamp(pointIndex, 1, etcap::kCalibrationPointCount);
   normalizedPoint_ = QPointF(std::clamp(normalized.x(), 0.0, 1.0),
                              std::clamp(normalized.y(), 0.0, 1.0));
   pointVisible_ = true;
@@ -43,7 +43,7 @@ void CalibrationTargetWindow::showGap() {
 }
 
 void CalibrationTargetWindow::showProgress(int completedCount) {
-  completedCount_ = std::clamp(completedCount, 0, 9);
+  completedCount_ = std::clamp(completedCount, 0, etcap::kCalibrationPointCount);
   update();
 }
 

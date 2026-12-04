@@ -271,7 +271,6 @@ if(Qt6_FOUND AND OpenCV_FOUND)
   endif()
 
   foreach(ETCAP_REQUIRED_ASSET
-      assets/xdc_lite_lraspp.onnx
       assets/xdc_pro_lraspp.onnx
       config/eye_fisheye_calibration.yaml
       config/scene_camera_intrinsics.json)
@@ -376,9 +375,6 @@ if(Qt6_FOUND AND OpenCV_FOUND)
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/assets"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/config"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_CURRENT_SOURCE_DIR}/assets/xdc_lite_lraspp.onnx"
-            "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/assets/xdc_lite_lraspp.onnx"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/xdc_pro_lraspp.onnx"
             "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/assets/xdc_pro_lraspp.onnx"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -405,6 +401,25 @@ if(Qt6_FOUND AND OpenCV_FOUND)
     COMMENT "Syncing LR-ASPP ONNX models, configs, and fonts to runtime output directory"
   )
   add_dependencies(et_cap_qt etcap_runtime_assets)
+
+  if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/keys/license_private_key_blob.h")
+    add_executable(license_issuer_gui WIN32
+      src/license_issuer_gui.cpp
+      src/dialog_theme.cpp
+      src/window_chrome.cpp
+    )
+    etcap_apply_app_icon(license_issuer_gui)
+    target_include_directories(license_issuer_gui PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(license_issuer_gui PRIVATE
+      application_license
+      Qt6::Widgets
+      bcrypt
+      dwmapi
+    )
+    if(MSVC)
+      target_compile_options(license_issuer_gui PRIVATE /W4 /permissive- /utf-8)
+    endif()
+  endif()
 
   if(ETCAP_HAVE_DIRECTML)
     foreach(ETCAP_DIRECTML_RUNTIME_FILE ${ETCAP_DIRECTML_RUNTIME_FILES})

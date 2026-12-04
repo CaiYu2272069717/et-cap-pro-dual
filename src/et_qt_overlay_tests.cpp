@@ -566,7 +566,7 @@ void testLiteOperationAcceptsDirectMlOrCpuForEveryEnabledEyeChannel() {
 
 void testAutomaticCameraSelectionReportsMatchedPhysicalDevice() {
   const etcap::CameraDeviceInfo secondEye{"USB Camera", "RIGHT", 0x0BDE, 0x8076, 2, 8};
-  const etcap::CameraDeviceInfo scene{"USB HDR Camera", "SCENE", 0x10BB, 0x2B08, 1, 4};
+  const etcap::CameraDeviceInfo scene{"USB HDR Camera", "SCENE", 0x0EDC, 0x2B10, 1, 4};
   const etcap::CameraDeviceInfo firstEye{"USB Camera", "LEFT", 0x0BDE, 0x8076, 2, 7};
   const std::vector<etcap::CameraDeviceInfo> devices{secondEye, scene, firstEye};
 
@@ -607,35 +607,35 @@ void testAutomaticHardwareKitSelection() {
   const etcap::CameraDeviceInfo liteEye2{"", "same", 0x0C45, 0x6366, 1, 8, "lite-eye-2"};
   const etcap::CameraDeviceInfo webcam{"USB Camera", "", 0x174F, 0x246A, 1, 9};
   const auto detect = [](const std::vector<etcap::CameraDeviceInfo> &devices,
-                         HardwareKit connected = HardwareKit::Unknown, bool binocular = true) {
+                         HardwareKit connected = HardwareKit::Unknown, bool binocular = false) {
     return etcap::autoSelectHardwareKit(devices, connected, binocular);
   };
   require(detect({}) == HardwareKit::Unknown && detect({webcam}) == HardwareKit::Unknown,
           "do not connect when no supported glasses are detected");
-  require(detect({v2Scene, v2Right, v1Eye, liteEye1}) == HardwareKit::Unknown,
-          "do not pair cameras from incomplete and incompatible kits");
-  require(detect({liteScene, liteEye1, liteEye1}) == HardwareKit::Unknown,
-          "duplicate enumeration is not a second Lite eye camera");
-  require(detect({v2Scene, v2Left}, HardwareKit::Unknown, false) == HardwareKit::OneToThreePro &&
-              detect({liteScene, liteEye1}, HardwareKit::Unknown, false) == HardwareKit::ThreeUsbLite,
-          "honor the explicit monocular preference for binocular kits");
-  require(detect({liteEye2, webcam, liteScene, liteEye1}) == HardwareKit::ThreeUsbLite,
-          "detect Lite using two different eye device paths regardless of serial or enumeration order");
-  require(detect({v1Eye, v1Scene, v2Scene, v2Left, liteScene, liteEye1, liteEye2}) ==
+  require(detect({v2Scene, v2Left, v2Right}) == HardwareKit::Unknown,
+          "Pro V1 Special Edition must ignore Pro V2 cameras");
+  require(detect({liteScene, liteEye1, liteEye2}) == HardwareKit::Unknown,
+          "Pro V1 Special Edition must ignore 3-USB Lite cameras");
+  require(detect({v1Scene}) == HardwareKit::Unknown && detect({v1Eye}) == HardwareKit::Unknown,
+          "Pro V1 requires both scene (0EDC:2B10) and right eye (0BDE:8076)");
+  require(detect({v1Eye, v1Scene, v2Scene, v2Left, v2Right, liteScene, liteEye1, liteEye2}) ==
               HardwareKit::ProV1,
-          "an incomplete Pro V2 kit must not take priority over a complete Pro V1");
-  const std::vector<etcap::CameraDeviceInfo> all{
-      liteEye1, v1Scene, v2Left, liteEye2, liteScene, v2Right, v1Eye, v2Scene};
-  require(detect(all) == HardwareKit::OneToThreePro,
-          "prefer Pro V2 when all three complete kits are available on startup");
-  require(detect(all, HardwareKit::ThreeUsbLite) == HardwareKit::ThreeUsbLite &&
-              detect(all, HardwareKit::ProV1) == HardwareKit::ProV1,
-          "newly attached hardware must not preempt a still-connected kit");
-  require(detect({v1Eye, v1Scene}, HardwareKit::OneToThreePro) == HardwareKit::ProV1,
-          "select another ready kit after the active kit has been unplugged");
-  const etcap::CameraDeviceInfo liteEye1Upper{"", "same", 0x0C45, 0x6366, 1, 7, "LITE-EYE-1"};
-  require(detect({liteScene, liteEye1, liteEye1Upper}) == HardwareKit::Unknown,
-          "case-variant DirectShow device path must be treated as duplicate, not a second Lite eye");
+          "Pro V1 Special Edition must always select Pro V1 when present");
+
+  // Capability-based Scene matching for alternate Pro V1 scene camera batches (different VID/PID/FriendlyName):
+  etcap::CameraDeviceInfo altBatchScene{"HD 1080P Webcam Module B", "", 0x1A2B, 0x3C4D, 1, 10, "alt-scene-path"};
+  altBatchScene.mjpgProfiles.push_back(etcap::CameraStreamProfile{1920, 1080, 30, 30, false});
+  etcap::CameraDeviceInfo laptopCam{"Integrated Camera", "", 0x174F, 0x246A, 1, 11, "laptop-cam-path"};
+  laptopCam.mjpgProfiles.push_back(etcap::CameraStreamProfile{1920, 1080, 30, 30, false});
+  require(detect({v1Eye, laptopCam}) == HardwareKit::Unknown,
+          "built-in laptop webcam must NEVER be mistaken for Pro V1 scene camera");
+  require(detect({v1Eye, laptopCam, altBatchScene}) == HardwareKit::ProV1,
+          "external MJPG 1080p scene camera from another batch must match Pro V1 by capability");
+  const etcap::CameraDeviceInfo *pickedScene =
+      etcap::selectBestProV1SceneDevice({v1Eye, laptopCam, altBatchScene});
+  require(pickedScene != nullptr && pickedScene->vid == 0x1A2B && pickedScene->pid == 0x3C4D,
+          "capability matcher must pick the external batch scene camera over built-in laptop webcam");
+
   CameraSpec dshowSpec;
   dshowSpec.dshowDevicePath = "@device:pnp:LITE-EYE-1";
   require(etcap::cameraDeviceMatchesSpec(liteEye1, dshowSpec),

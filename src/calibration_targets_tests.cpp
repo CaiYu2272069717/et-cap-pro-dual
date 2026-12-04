@@ -269,13 +269,27 @@ void testCalibrationPointTransitionResetsBeforeShowingNextPoint() {
           "calibration point transition must reset tracking before showing the next point");
 }
 
+void testSixteenPointGrid() {
+  const auto points = etcap::CalibrationGrid::screenSixteenPoints(QSize(1920, 1080));
+  require(points.size() == 16, "sixteen-point calibration grid must have 16 points");
+  require(points.front().x() > 0.02 && points.front().x() < 0.10,
+          "sixteen-point grid outer-left margin should match 2% edge gap + outer radius");
+  require(points.back().x() > 0.90 && points.back().x() < 0.98,
+          "sixteen-point grid outer-right margin should be symmetric");
+  require(std::abs(points[0].y() - points[3].y()) < 1e-6 &&
+              std::abs(points[0].x() - points[12].x()) < 1e-6,
+          "sixteen-point grid must align in 4x4 rows and columns");
+}
+
 void testCalibrationPointProgressKeepsSavedSamplesOnEarlyStatus() {
-  std::array<int, 9> savedSamples = {};
+  std::array<int, etcap::kCalibrationPointCount> savedSamples = {};
   savedSamples[3] = 1;
-  require(etcap::calibrationPointSampleCount(savedSamples, 4) == 1,
+  savedSamples[15] = 3;
+  require(etcap::calibrationPointSampleCount(savedSamples, 4) == 1 &&
+              etcap::calibrationPointSampleCount(savedSamples, 16) == 3,
           "early calibration status must keep the current point's saved sample count");
   require(etcap::calibrationPointSampleCount(savedSamples, 0) == 0 &&
-              etcap::calibrationPointSampleCount(savedSamples, 10) == 0,
+              etcap::calibrationPointSampleCount(savedSamples, 17) == 0,
           "calibration progress lookup must reject out-of-range point indices safely");
 }
 
@@ -283,6 +297,7 @@ void testCalibrationPointProgressKeepsSavedSamplesOnEarlyStatus() {
 
 int main() {
   testNinePointGrid();
+  testSixteenPointGrid();
   testScreenTargetRecognition();
   testScreenTargetRejectsPlainBrightDisk();
   testScreenTargetDetectionGate();

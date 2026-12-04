@@ -45,15 +45,21 @@ struct ApplicationLicenseStatus {
 
 struct ApplicationLicenseConfiguration {
   QString licenseFilePath;
+  QString userLicenseFilePath;
   QString clockStateFilePath;
   QString clockStateRegistryPath;
   QString clockStateRegistryValue;
+  QString trialStateFilePath;
+  QString trialStateRegistryPath;
+  QString trialStateRegistryValue;
   QByteArray publicKeyModulus;
   QByteArray publicKeyExponent;
   QString localMachineCodeOverride;
   bool protectClockState = true;
   bool mirrorClockStateInRegistry = true;
   bool bypassLicenseCheck = false;
+  bool autoTrialEnabled = false;
+  int autoTrialDays = 7;
 
   // Test seam only. Production leaves both fields empty and always uses the
   // embedded RSA public key plus Windows CNG verification.
@@ -82,10 +88,21 @@ public:
       ApplicationLicenseConfiguration configuration =
           defaultApplicationLicenseConfiguration());
 
+  void setLicenseFilePath(const QString &path);
+  [[nodiscard]] const ApplicationLicenseConfiguration &configuration() const noexcept {
+    return configuration_;
+  }
+
   [[nodiscard]] ApplicationLicenseStatus
   evaluate(const QDateTime &now = QDateTime());
 
 private:
+  [[nodiscard]] ApplicationLicenseStatus
+  evaluateAutoTrial(const QDateTime &effectiveTime,
+                    const QString &localMachineCode);
+  bool checkAndPersistClockHighWater(const QDateTime &effectiveTime,
+                                     ApplicationLicenseStatus *status);
+
   ApplicationLicenseConfiguration configuration_;
   QDateTime sessionHighWaterUtc_;
   QDateTime persistedHighWaterUtc_;
@@ -93,6 +110,12 @@ private:
   bool clockStateLoaded_ = false;
   QString clockStateError_;
 };
+
+[[nodiscard]] QByteArray
+decodeActivationCodeToJson(const QString &codeOrJson, QString *error = nullptr);
+[[nodiscard]] bool installSignedLicenseFromInput(
+    const QString &codeOrJson, const ApplicationLicenseConfiguration &config,
+    ApplicationLicenseStatus *outStatus = nullptr, QString *error = nullptr);
 
 [[nodiscard]] QString
 applicationLicenseWarningText(const ApplicationLicenseStatus &status);

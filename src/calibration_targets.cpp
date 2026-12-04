@@ -321,7 +321,8 @@ evaluateCalibrationPointGate(const CalibrationPointGateInput &input) {
   return decision;
 }
 
-int calibrationPointSampleCount(const std::array<int, 9> &savedSamples, int pointIndex) {
+int calibrationPointSampleCount(
+    const std::array<int, kCalibrationPointCount> &savedSamples, int pointIndex) {
   if (pointIndex < 1 || pointIndex > static_cast<int>(savedSamples.size())) {
     return 0;
   }
@@ -343,6 +344,24 @@ const std::array<QPointF, 9> &CalibrationGrid::screenNinePoints() {
       QPointF(0.5, 0.5), QPointF(0.1, 0.1), QPointF(0.5, 0.1),
       QPointF(0.9, 0.1), QPointF(0.1, 0.5), QPointF(0.9, 0.5),
       QPointF(0.1, 0.9), QPointF(0.5, 0.9), QPointF(0.9, 0.9)};
+  return points;
+}
+
+std::array<QPointF, 16> CalibrationGrid::screenSixteenPoints(const QSize &screenSize) {
+  const double w = std::max(1.0, static_cast<double>(screenSize.width()));
+  const double h = std::max(1.0, static_cast<double>(screenSize.height()));
+  const double baseRadius = kCalibrationMarkerBaseRadiusScreenScale * std::min(w, h);
+  const double outerRadius = baseRadius * kCalibrationMarkerOuterRadiusScale;
+  const double edgeX = std::clamp(kCalibrationOuterEdgeGap + outerRadius / w, 0.0, 0.45);
+  const double edgeY = std::clamp(kCalibrationOuterEdgeGap + outerRadius / h, 0.0, 0.45);
+  std::array<QPointF, 16> points{};
+  for (int row = 0; row < 4; ++row) {
+    for (int col = 0; col < 4; ++col) {
+      const double x = edgeX + (1.0 - 2.0 * edgeX) * static_cast<double>(col) / 3.0;
+      const double y = edgeY + (1.0 - 2.0 * edgeY) * static_cast<double>(row) / 3.0;
+      points[static_cast<std::size_t>(row * 4 + col)] = QPointF(x, y);
+    }
+  }
   return points;
 }
 

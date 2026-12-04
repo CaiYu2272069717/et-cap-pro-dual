@@ -65,6 +65,7 @@ struct CameraDeviceInfo {
   HardwareKit hardwareKit = HardwareKit::Unknown;
   CameraModel cameraModel = CameraModel::Unknown;
   CaptureBackend backend = CaptureBackend::DirectShowNative;
+  std::vector<CameraStreamProfile> mjpgProfiles;
 };
 
 [[nodiscard]] bool preferNativeDirectShowCapture();

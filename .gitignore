@@ -22,6 +22,7 @@
 /*.exe
 
 # Local diagnostics and discarded third-party experiments
+/keys/
 /scratch/
 /scene_seq*_frame*.jpg
 /scene_seq*_neighbors/

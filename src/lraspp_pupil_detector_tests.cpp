@@ -99,41 +99,6 @@ int main(int argc, char **argv) {
     proRight.stop();
   }
 
-  // 2. Test Lite LR-ASPP model on 640x480 and 320x240 (120fps scaled fisheye).
-  {
-    etcap::NearEyePreviewProcessor lite30;
-    QString err;
-    if (!lite30.start(etcap::EyeCameraRole::Left, etcap::CameraModel::LiteEye30, 640, 480, &err)) {
-      std::cerr << "Lite 640x480 LR-ASPP start failed: " << err.toStdString() << '\n';
-      return 7;
-    }
-    QImage blank(640, 480, QImage::Format_RGB888);
-    blank.fill(QColor(30, 30, 30));
-    const auto res = runSingleFrame(lite30, encodeJpeg(blank), 640, 480, 1U);
-    if (!res.frame.hasFrame || res.orientedFrame.size() != QSize(480, 360) || res.pupilDetected) {
-      std::cerr << "Lite 640x480 LR-ASPP check failed\n";
-      return 8;
-    }
-    lite30.stop();
-  }
-
-  {
-    etcap::NearEyePreviewProcessor lite120;
-    QString err;
-    if (!lite120.start(etcap::EyeCameraRole::Right, etcap::CameraModel::LiteEye30, 320, 240, &err)) {
-      std::cerr << "Lite 320x240 LR-ASPP start failed: " << err.toStdString() << '\n';
-      return 9;
-    }
-    QImage blankSmall(320, 240, QImage::Format_RGB888);
-    blankSmall.fill(QColor(30, 30, 30));
-    const auto res = runSingleFrame(lite120, encodeJpeg(blankSmall), 320, 240, 1U);
-    if (!res.frame.hasFrame || res.orientedFrame.size() != QSize(320, 240) || res.pupilDetected) {
-      std::cerr << "Lite 320x240 LR-ASPP check failed\n";
-      return 10;
-    }
-    lite120.stop();
-  }
-
-  std::cout << "lraspp_pupil_detector_tests passed\n";
+  std::cout << "lraspp_pupil_detector_tests (Pro V1 Special Edition) passed\n";
   return 0;
 }

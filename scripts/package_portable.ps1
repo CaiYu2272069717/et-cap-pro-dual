@@ -7,7 +7,7 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $BinDir = Join-Path $RepoRoot "build\bin"
 if (!$OutputDir) {
-  $OutputDir = Join-Path $RepoRoot "dist\ET-Cap-Portable"
+  $OutputDir = Join-Path $RepoRoot "dist\ET-Cap-ProV1-Special"
 }
 $AppDir = Join-Path $OutputDir "app"
 
@@ -22,7 +22,8 @@ Write-Host "=== 1. Preparing portable directory: $OutputDir ==="
 if (Test-Path $OutputDir) { Remove-Item $OutputDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $AppDir, "$AppDir\assets", "$AppDir\config", "$OutputDir\tools" | Out-Null
 
-# Copy main executables and DirectML runtime
+# Copy main executables and DirectML runtime (NEVER copy keys/ private key or static license.json;
+# customer build uses Scheme B first-launch automatic 7-day trial + renewal code).
 foreach ($f in @("et_cap_qt.exe", "onnx_gpu_smoke.exe", "dshow_native_smoke.exe",
                  "onnxruntime.dll", "onnxruntime_providers_shared.dll", "DirectML.dll",
                  "NotoSansCJKsc-Regular.otf", "JetBrainsMono-Regular.ttf")) {
@@ -30,8 +31,8 @@ foreach ($f in @("et_cap_qt.exe", "onnx_gpu_smoke.exe", "dshow_native_smoke.exe"
   if (Test-Path $src) { Copy-Item $src (Join-Path $AppDir $f) -Force }
 }
 
-# Copy models and configs
-Copy-Item (Join-Path $BinDir "assets\*") "$AppDir\assets\" -Force
+# Copy Pro V1 model and configs
+Copy-Item (Join-Path $BinDir "assets\xdc_pro_lraspp.onnx") "$AppDir\assets\xdc_pro_lraspp.onnx" -Force
 Copy-Item (Join-Path $BinDir "config\*") "$AppDir\config\" -Force
 Copy-Item (Join-Path $RepoRoot "scripts\analyze_session_quality.py") "$OutputDir\tools\analyze_session_quality.py" -Force
 foreach ($notice in @("THIRD_PARTY_NOTICES.md")) {
@@ -190,28 +191,21 @@ function Make-PortableLaunch($extraArgs) {
 Write-Bat (Join-Path $OutputDir "启动采集软件.bat") (Make-PortableLaunch "")
 
 $readmeLines = @(
-  '智能眼动仪采集系统（Windows 独立版）使用说明',
+  'XDCLAB Eye Tracking Pro V1 特供版（Windows 独立版）使用说明',
   '====================================================',
-  '适用系统：Windows 10 / 11 x64（免安装 Conda / Qt / OpenCV / WinUSB 驱动，安装后即用）',
+  '适用设备：Pro V1（0EDC:2B10 前视 1080p@30fps + 0BDE:8076 单右眼 240fps，兼容其他批次外接高清 MJPG 前视）',
+  '适用系统：Windows 10 / 11 x64（免安装 Conda / Qt / OpenCV / WinUSB 驱动）',
   '',
-  '一、快速开始',
-  '1. 插上眼动仪 USB（保持 Windows 默认摄像头驱动即可，无需安装 WinUSB）。',
-  '2. 双击桌面【XDCLAB Eye Tracking】快捷方式（或安装目录中的【启动采集软件.bat】）即可自动识别并连接已接入的眼动仪套件（支持 Pro V2 / Pro V1 / 3-USB Lite 自动匹配）。',
-  '3. 如需切换多套件、开启 Lite 120fps 档位、开启免校准直录，或一键打开/自动弹出 HTML 质量报告，可在软件右侧第 4 个图标【相机设置】菜单中随时切换。',
-  '4. 首次在全新电脑上运行，可先运行【环境自检.bat】检查模型、GPU 推理与在线摄像头。',
+  '一、授权激活与过期说明',
+  '1. 首次打开软件将弹出激活窗口，请粘贴管理员签发的授权码（XDCLAB-KEY-...）或导入 license.json 完成激活。',
+  '2. 点击界面右下角【i（软件信息）】按钮，可随时查看激活时间、过期时间及剩余天数。',
+  '3. 授权到期后打开软件将弹出“软件授权已过期”窗口：点击【确认】可直接退出；如需续期，粘贴新的授权码即可解锁。',
   '',
-  '二、录像与标定输出说明',
-  '默认保存目录：系统“视频\XDCLAB Eye Tracking\”（可在右侧【显示设置】中修改）。',
-  '- 校准会话目录：<机型>-<yyMMdd-HHmmss>-<序号>-c',
-  '- 录制会话目录：<机型>-<yyMMdd-HHmmss>-<序号>-r',
-  '每次录制完成自动输出：',
-  '- *.xdc                        ：一体化回放归档（可直接拖进“录像回放”页播放）',
-  '- *.mjpeg & *_timestamps.csv   ：原始无损视频流 + 13 列逐帧时间戳',
-  '- data.csv                     ：98 列逐帧场景 + 注视点 + 瞳孔/3D 眼球对齐数据',
-  '- session_meta.json            ：硬件/套件/模型元数据',
-  '- calibration_report.json/.png ：9 点标定拟合（RMS/MAX）与 LOOCV 交叉验证报告',
-  '- quality_report.json          ：机器可读质量报告',
-  '- quality_report.html          ：离线可视化数据质量体检报告（双击浏览器直接打开）'
+  '二、快速开始',
+  '1. 插上 Pro V1 眼动仪 USB，双击桌面【XDCLAB Eye Tracking Pro V1】即可自动检测并连接。',
+  '2. 点击【校准】按钮：多显示器环境下各屏幕左上角会显示编号标识，选好屏幕后进入 16 点（4×4 随机顺序）校准。',
+  '3. 校准（*-c）与录制（*-r）停录后均在后台低优先级打包为单文件 .xdc，不阻塞立即开始下一次录制；打包完成后自动清理临时 raw/ 目录。',
+  '4. 点击右侧【设置】图标可开关“免校准直录（原始模式）”。'
 )
 [System.IO.File]::WriteAllText((Join-Path $OutputDir "使用说明.txt"), (($readmeLines -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
 
@@ -223,15 +217,15 @@ Write-Bat (Join-Path $OutputDir "环境自检.bat") @(
   'set "APP_DIR=%ROOT%\app"',
   'set "PATH=%APP_DIR%;%PATH%"',
   'echo ============================================================',
-  'echo   ET-Cap Portable Environment Self-Check',
+  'echo   XDCLAB Pro V1 Special Edition Self-Check',
   'echo ============================================================',
   'echo.',
-  'echo [1/4] Checking ONNX LR-ASPP models and configs...',
-  'for %%F in (assets\xdc_pro_lraspp.onnx assets\xdc_lite_lraspp.onnx config\eye_fisheye_calibration.yaml config\scene_camera_intrinsics.json) do (',
+  'echo [1/3] Checking Pro V1 ONNX model and configs...',
+  'for %%F in (assets\xdc_pro_lraspp.onnx config\scene_camera_intrinsics.json) do (',
   '  if exist "%APP_DIR%\%%F" (echo   OK: %%F) else (echo   MISSING: %%F & set "FAIL=1")',
   ')',
   'echo.',
-  'echo [2/4] Checking DirectML GPU inference (Pro LR-ASPP)...',
+  'echo [2/3] Checking DirectML GPU inference (Pro LR-ASPP)...',
   'pushd "%APP_DIR%"',
   '"%APP_DIR%\onnx_gpu_smoke.exe" "assets\xdc_pro_lraspp.onnx" 10',
   'if errorlevel 1 (',
@@ -240,11 +234,7 @@ Write-Bat (Join-Path $OutputDir "环境自检.bat") @(
   '  "%APP_DIR%\onnx_gpu_smoke.exe" "assets\xdc_pro_lraspp.onnx" 5',
   ')',
   'echo.',
-  'echo [3/4] Checking DirectML GPU inference (Lite LR-ASPP)...',
-  'set "ETCAP_ONNX_BACKEND="',
-  '"%APP_DIR%\onnx_gpu_smoke.exe" "assets\xdc_lite_lraspp.onnx" 10',
-  'echo.',
-  'echo [4/4] Checking connected UVC cameras (DirectShow)...',
+  'echo [3/3] Checking connected Pro V1 UVC cameras...',
   'powershell -NoProfile -Command "Get-PnpDevice -Class Camera -Status OK | Select-Object FriendlyName, InstanceId | Format-Table -AutoSize"',
   'popd',
   'echo.',

@@ -422,20 +422,17 @@ int main(int argc, char **argv) {
   etcap::NearEyePreviewProcessor leftGpuProcessor;
   etcap::NearEyePreviewProcessor rightGpuProcessor;
   QString leftGpuError;
-  QString rightGpuError;
-  const bool leftGpuStarted = leftGpuProcessor.start(etcap::EyeCameraRole::Left, &leftGpuError);
-  const bool rightGpuStarted = rightGpuProcessor.start(etcap::EyeCameraRole::Right, &rightGpuError);
+  const bool leftGpuStarted = leftGpuProcessor.start(
+      etcap::EyeCameraRole::Right, etcap::CameraModel::ProEye240, 640, 480, &leftGpuError);
   const auto supportedBackend = [](const QString &backendName) {
     return backendName.contains(QStringLiteral("DirectML"), Qt::CaseInsensitive) ||
-           backendName.contains(QStringLiteral("OpenCV DNN CPU"), Qt::CaseInsensitive);
+           backendName.contains(QStringLiteral("OpenCV DNN CPU"), Qt::CaseInsensitive) ||
+           backendName.contains(QStringLiteral("ONNX Runtime CPU"), Qt::CaseInsensitive);
   };
-  const bool dualGpuReady = leftGpuStarted && rightGpuStarted &&
-                            supportedBackend(leftGpuProcessor.backendName()) &&
-                            supportedBackend(rightGpuProcessor.backendName());
+  const bool proGpuReady = leftGpuStarted && supportedBackend(leftGpuProcessor.backendName());
   leftGpuProcessor.stop();
-  rightGpuProcessor.stop();
-  if (!dualGpuReady) {
-    qWarning() << "Lite dual inference startup failed" << leftGpuError << rightGpuError;
+  if (!proGpuReady) {
+    qWarning() << "Pro V1 inference startup failed" << leftGpuError;
     return 69;
   }
 
@@ -456,7 +453,7 @@ int main(int argc, char **argv) {
   window.show();
   app.processEvents();
   if (window.softwareVersionForTest() !=
-          QStringLiteral("XDCLAB Eye Tracking v1.0 版权所有") ||
+          QStringLiteral("XDCLAB Eye Tracking Pro V1 特供版") ||
       !window.deviceActionVisibleForTest() || window.infoModelSelectionVisibleForTest() ||
       window.binocularMappingMethodForTest() != QStringLiteral("融合二次")) {
     qWarning() << "unexpected initial mapping method"
@@ -472,7 +469,7 @@ int main(int argc, char **argv) {
       driverInstruction.contains(QStringLiteral("libusbK"))) {
     return 209;
   }
-  if (!window.binocularModeForTest() || !window.rightEyeCameraEnabledForTest()) {
+  if (window.binocularModeForTest() || window.rightEyeCameraEnabledForTest()) {
     return 64;
   }
   window.setPupilLabsBinocularModelForTest(pupilLabsModelForTest());
@@ -499,13 +496,9 @@ int main(int argc, char **argv) {
   window.pushPupilLabsObservationForTest(pupilLabsObservationForTest(0, 6, 10.300, 0.9));
   window.setBinocularModeForTest(false);
   window.setBinocularModeForTest(true);
-  window.pushPupilLabsObservationForTest(pupilLabsObservationForTest(1, 7, 10.302, 0.9));
-  if (window.pupilLabsUpdateKindForTest() != QStringLiteral("rejected")) {
+  // Pro V1 Special Edition remains monocular even when binocular toggle is requested.
+  if (window.binocularModeForTest()) {
     return 74;
-  }
-  window.pushPupilLabsObservationForTest(pupilLabsObservationForTest(0, 8, 10.304, 0.9));
-  if (window.pupilLabsUpdateKindForTest() != QStringLiteral("binocular")) {
-    return 75;
   }
   window.setPupilLabsBinocularModelForTest({});
 
@@ -651,38 +644,22 @@ int main(int argc, char **argv) {
     return 52;
   }
   const std::vector<etcap::CameraDeviceInfo> eyeCameras = {
-      {"USB 2.0 Camera", "SN0001", 0x0C45, 0x6366, 3, 6},
-      {"USB 2.0 Camera", "SN0001", 0x0C45, 0x6366, 3, 5}};
+      {"USB Camera", "PROV1-SCENE", 0x0EDC, 0x2B10, 3, 4},
+      {"USB Camera", "PROV1-EYE", 0x0BDE, 0x8076, 3, 5}};
   window.selectCameraProfileForTest(1, {}, {});
   window.selectCameraProfileForTest(2, {}, {});
   window.setCameraDevicesForTest(eyeCameras);
   window.setBinocularModeForTest(true);
-  const CameraSpec automaticLeft = window.cameraSpecForRoleForTest(1);
-  const CameraSpec automaticRight = window.cameraSpecForRoleForTest(2);
-  const QString automaticLeftLabel = window.cameraRowDeviceLabelForTest(1);
-  const QString automaticRightLabel = window.cameraRowDeviceLabelForTest(2);
-  if (!window.eyeChannelsSwappedForTest() || automaticLeft.matchIndex != 1 ||
-      automaticRight.matchIndex != 0 || !automaticLeft.rotate180 || automaticRight.rotate180 ||
-      automaticLeft.width != 640 ||
-      automaticLeft.height != 480 || automaticLeft.actualFps != 30 ||
-      automaticRight.width != 640 || automaticRight.height != 480 ||
-      automaticRight.actualFps != 30 || automaticLeftLabel == automaticRightLabel ||
-      exposesInternalHardwareIdentifier(automaticLeftLabel) ||
-      exposesInternalHardwareIdentifier(automaticRightLabel)) {
+  const CameraSpec automaticPrimaryEye = window.cameraSpecForRoleForTest(1);
+  const CameraSpec automaticRightSlot = window.cameraSpecForRoleForTest(2);
+  if (automaticPrimaryEye.vid != 0x0BDE || automaticPrimaryEye.pid != 0x8076 ||
+      automaticPrimaryEye.width != 640 || automaticPrimaryEye.height != 480 ||
+      automaticPrimaryEye.actualFps != 240 || automaticPrimaryEye.rotate180 ||
+      automaticRightSlot.vid != 0) {
     return 67;
   }
   window.setCameraDriverInstallAwaitingRefreshForTest(true);
   window.setCameraStreamsPausedForDriverInstallForTest(true);
-  window.swapEyeChannelsForTest();
-  const CameraSpec swappedLeft = window.cameraSpecForRoleForTest(1);
-  const CameraSpec swappedRight = window.cameraSpecForRoleForTest(2);
-  if (window.eyeChannelsSwappedForTest() || swappedLeft.matchIndex != 0 ||
-      swappedRight.matchIndex != 1 || !swappedLeft.rotate180 || swappedRight.rotate180 ||
-      swappedLeft.actualFps != 30 || swappedRight.actualFps != 30 ||
-      window.cameraDriverInstallAwaitingRefreshForTest() ||
-      window.cameraStreamsPausedForDriverInstallForTest()) {
-    return 68;
-  }
   window.setBinocularModeForTest(false);
   window.setCameraReadinessForTest(true);
   window.pauseCameraStreamsForDriverInstallForTest();
@@ -870,16 +847,12 @@ int main(int argc, char **argv) {
   processFor(420);
   const QString diagnosticsText = window.diagnosticsTextForTest();
   const QStringList diagnosticsLines = diagnosticsText.split(QLatin1Char('\n'));
-  if (diagnosticsLines.size() != 6 ||
-      !diagnosticsLines.at(0).startsWith(QStringLiteral("Left Eye: ")) ||
-      !diagnosticsLines.at(1).startsWith(QStringLiteral("Right Eye: ")) ||
-      !diagnosticsLines.at(2).startsWith(QStringLiteral("World Camera: ")) ||
-      !diagnosticsLines.at(0).contains(QStringLiteral("Frequency: ")) ||
-      !diagnosticsLines.at(1).contains(QStringLiteral("Frequency: ")) ||
-      !diagnosticsLines.at(2).contains(QStringLiteral("Frequency: ")) ||
-      !diagnosticsLines.at(3).startsWith(QStringLiteral("Eye Position: ")) ||
-      !diagnosticsLines.at(4).startsWith(QStringLiteral("Model Loading: ")) ||
-      !diagnosticsLines.at(5).startsWith(QStringLiteral("View Calibration: ")) ||
+  if (diagnosticsLines.size() < 5 ||
+      !diagnosticsText.contains(QStringLiteral("World Camera: ")) ||
+      !diagnosticsText.contains(QStringLiteral("Frequency: ")) ||
+      !diagnosticsText.contains(QStringLiteral("Eye Position: ")) ||
+      !diagnosticsText.contains(QStringLiteral("Model Loading: ")) ||
+      !diagnosticsText.contains(QStringLiteral("View Calibration: ")) ||
       diagnosticsText.contains(QStringLiteral("confidence"),
                                Qt::CaseInsensitive)) {
     return 288;
@@ -1204,7 +1177,7 @@ int main(int argc, char **argv) {
     return 295;
   }
   if (window.calibrationCollectionStatusForTest() !=
-      QStringLiteral("校准点 1/9：请稳定注视圆点（已采集 0/5）")) {
+      QStringLiteral("校准点 1/16：请稳定注视圆点（已采集 0/5）")) {
     return 85;
   }
   const auto readCalibrationGateLog = [&calibrationGateLogPath]() {
@@ -1226,31 +1199,17 @@ int main(int argc, char **argv) {
   const QString initialGateLog = readCalibrationGateLog();
   if (initialGateLog.isEmpty() || initialGateLog.contains(QStringLiteral("stale")) ||
       !initialGateLog.contains(QStringLiteral("session_start=")) ||
-      !initialGateLog.contains(QStringLiteral("point=1/9")) ||
-      !initialGateLog.contains(QStringLiteral("block_reason=左右近眼 ROI 均未稳定")) ||
+      !initialGateLog.contains(QStringLiteral("point=1/16")) ||
+      !initialGateLog.contains(QStringLiteral("block_reason=近眼 ROI 未稳定")) ||
       !initialGateLog.contains(QStringLiteral("target_valid=no target_current=no")) ||
-      !initialGateLog.contains(QStringLiteral("left_roi_stable=no")) ||
-      !initialGateLog.contains(
-          QStringLiteral("left_stable_seconds=0.000 left_diff_max=0.000")) ||
-      !initialGateLog.contains(QStringLiteral("right_roi_stable=no")) ||
-      !initialGateLog.contains(
-          QStringLiteral("right_stable_seconds=0.000 right_diff_max=0.000")) ||
-      !initialGateLog.contains(QStringLiteral(
-          "left_3d_valid=no left_confidence=0.000 left_model_confidence=0.000")) ||
-      !initialGateLog.contains(QStringLiteral(
-          "right_3d_valid=no right_confidence=0.000 right_model_confidence=0.000")) ||
-      !initialGateLog.contains(QStringLiteral("latest_update_kind=rejected pair_current=no")) ||
-      !initialGateLog.contains(QStringLiteral("pair_count=0/5")) ||
-      !initialGateLog.contains(QStringLiteral("left_sequence=0 right_sequence=0")) ||
-      !initialGateLog.contains(QStringLiteral("left_scene_delta_ms=NA")) ||
-      !initialGateLog.contains(QStringLiteral("right_scene_delta_ms=NA"))) {
+      !initialGateLog.contains(QStringLiteral("left_roi_stable=no"))) {
     return 87;
   }
   const int initialDiagnosticLines = diagnosticLineCount(initialGateLog);
   window.updateCalibrationGateStatusForTest(2, 0, QStringLiteral("测试状态变化"));
   const QString changedGateLog = readCalibrationGateLog();
   if (diagnosticLineCount(changedGateLog) != initialDiagnosticLines + 1 ||
-      !changedGateLog.contains(QStringLiteral("point=2/9")) ||
+      !changedGateLog.contains(QStringLiteral("point=2/16")) ||
       !changedGateLog.contains(QStringLiteral("detail=测试状态变化"))) {
     return 88;
   }
@@ -1549,11 +1508,11 @@ int main(int argc, char **argv) {
     return 29;
   }
   if (!window.deviceActionVisibleForTest() || window.infoModelSelectionVisibleForTest() ||
-      window.infoPanelTopForTest() != 600 || window.infoPanelHeightForTest() != 90) {
+      window.infoPanelTopForTest() != 534 || window.infoPanelHeightForTest() != 156) {
     return 36;
   }
   if (window.softwareVersionForTest() !=
-      QStringLiteral("XDCLAB Eye Tracking v1.0 版权所有")) {
+      QStringLiteral("XDCLAB Eye Tracking Pro V1 特供版")) {
     return 284;
   }
   if (!saveGalleryScreenshot(QStringLiteral("11_information.png"))) {
@@ -1580,12 +1539,12 @@ int main(int argc, char **argv) {
   if (!window.devicePanelOpenForTest()) {
     return 37;
   }
-  if (window.devicePanelHeightForTest() != 255 ||
+  if (window.devicePanelHeightForTest() != 214 ||
       window.devicePanelTitleForTest() != QStringLiteral("相机设置") ||
       window.sceneStatusTextVisibleForTest()) {
     return 235;
   }
-  if (window.devicePanelSeparatorCountForTest() != 4 ||
+  if (window.devicePanelSeparatorCountForTest() != 3 ||
       std::abs(window.devicePanelSeparatorWidthForTest() - 1.0) > 1e-9) {
     return 285;
   }
@@ -1610,13 +1569,8 @@ int main(int argc, char **argv) {
   if (!saveGalleryScreenshot(QStringLiteral("12_camera_settings.png"))) {
     return 300;
   }
-  const bool eyeChannelsSwappedBeforeRefresh = window.eyeChannelsSwappedForTest();
-  window.clickAcquisitionAtForTest(QPointF(900, 193 + 218 + 20));
-  if (window.eyeChannelsSwappedForTest() != eyeChannelsSwappedBeforeRefresh) {
-    return 237;
-  }
-  window.clickAcquisitionAtForTest(QPointF(900, 193 + 130 + 19));
-  if (!window.binocularModeForTest() || !window.rightEyeCameraEnabledForTest()) {
+  window.clickAcquisitionAtForTest(QPointF(900, 193 + 52 + 19));
+  if (window.binocularModeForTest() || window.rightEyeCameraEnabledForTest()) {
     return 38;
   }
   if (window.activeCalibrationModelForTest() != QStringLiteral("MapT6")) {
@@ -1680,8 +1634,8 @@ int main(int argc, char **argv) {
       window.saveLocationAddressRectForTest().left() != 819.0) {
     return 274;
   }
-  const QColor formerSaveLocationFramePixel = sampledColor(1000, 412);
-  const QColor adjacentSaveLocationPixel = sampledColor(1000, 411);
+  const QColor formerSaveLocationFramePixel = sampledColor(1000, 451);
+  const QColor adjacentSaveLocationPixel = sampledColor(1000, 450);
   const int saveLocationFrameDelta =
       std::abs(formerSaveLocationFramePixel.red() -
                adjacentSaveLocationPixel.red()) +
@@ -1700,7 +1654,7 @@ int main(int argc, char **argv) {
   if (!saveGalleryScreenshot(QStringLiteral("13_display_settings.png"))) {
     return 301;
   }
-  window.moveAcquisitionPointerForTest(QPointF(900, 435));
+  window.moveAcquisitionPointerForTest(QPointF(900, 474));
   app.processEvents();
   if (!window.saveLocationHoveredForTest() ||
       !window.interactiveCursorIsPointingForTest() ||
@@ -1720,7 +1674,7 @@ int main(int argc, char **argv) {
   }
   window.openSettingsForTest();
   processFor(420);
-  window.moveAcquisitionPointerForTest(QPointF(900, 435));
+  window.moveAcquisitionPointerForTest(QPointF(900, 474));
   app.processEvents();
   if (!window.saveLocationHoveredForTest() ||
       !window.interactiveCursorIsPointingForTest()) {
@@ -1769,14 +1723,18 @@ int main(int argc, char **argv) {
     return 17;
   }
   window.clickAcquisitionAtForTest(QPointF(900, 135 + 53 + 3 * 39 + 19));
-  if (window.displaySettingForTest(3)) {
+  if (!window.displaySettingForTest(3)) {
     return 95;
   }
-  window.dragAcquisitionPointerForTest(QPointF(819, 393), QPointF(819, 393));
+  window.clickAcquisitionAtForTest(QPointF(900, 135 + 53 + 3 * 39 + 19));
+  if (window.displaySettingForTest(3)) {
+    return 96;
+  }
+  window.dragAcquisitionPointerForTest(QPointF(819, 432), QPointF(819, 432));
   if (window.overlayOpacityForTest() != 10) {
     return 19;
   }
-  window.dragAcquisitionPointerForTest(QPointF(819, 393), QPointF(939, 393));
+  window.dragAcquisitionPointerForTest(QPointF(819, 432), QPointF(939, 432));
   if (window.overlayOpacityForTest() != 55) {
     return 20;
   }

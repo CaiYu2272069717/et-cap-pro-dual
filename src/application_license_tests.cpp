@@ -491,5 +491,52 @@ int main(int argc, char **argv) {
     }
   }
 
+  // Scheme B test: First-launch auto 7-day trial + rollback detection + expiry + renewal override.
+  {
+    etcap::ApplicationLicenseConfiguration trialConfig =
+        etcap::defaultApplicationLicenseConfiguration();
+    trialConfig.protectClockState = false;
+    trialConfig.mirrorClockStateInRegistry = false;
+    trialConfig.licenseFilePath = temporaryDirectory.filePath(QStringLiteral("absent-license.json"));
+    trialConfig.userLicenseFilePath = temporaryDirectory.filePath(QStringLiteral("installed-renewal.json"));
+    trialConfig.clockStateFilePath = temporaryDirectory.filePath(QStringLiteral("trial-clock.json"));
+    trialConfig.trialStateFilePath = temporaryDirectory.filePath(QStringLiteral("trial-state.json"));
+    trialConfig.autoTrialEnabled = true;
+    trialConfig.autoTrialDays = 7;
+
+    etcap::ApplicationLicenseGuard trialGuard(trialConfig);
+    const QDateTime day0 = utc(QStringLiteral("2026-12-03T10:00:00Z"));
+    const etcap::ApplicationLicenseStatus s0 = trialGuard.evaluate(day0);
+    if (s0.locked() || s0.daysRemaining != 7 || s0.notBeforeUtc != day0 ||
+        s0.expiresAtUtc != day0.addDays(7) || !QFile::exists(trialConfig.trialStateFilePath)) {
+      return 22;
+    }
+    // Day 3: still valid, 4 days remaining.
+    const etcap::ApplicationLicenseStatus s3 = trialGuard.evaluate(day0.addDays(3));
+    if (s3.locked() || s3.daysRemaining != 4) {
+      return 23;
+    }
+    // Clock rollback to day 1 (before day 3 high-water): must lock with ClockRollback!
+    const etcap::ApplicationLicenseStatus sRollback = trialGuard.evaluate(day0.addDays(1));
+    if (!sRollback.locked() || sRollback.reason != etcap::ApplicationLockReason::ClockRollback) {
+      return 24;
+    }
+    // Day 8: expired!
+    const etcap::ApplicationLicenseStatus sExpired = trialGuard.evaluate(day0.addDays(8));
+    if (!sExpired.locked() || sExpired.reason != etcap::ApplicationLockReason::LicenseExpired) {
+      return 25;
+    }
+    // Renewal activation code format decode check.
+    const QByteArray sampleJson = R"({"schema":1,"product":"XDCLAB Eye Tracking Lite"})";
+    const QString sampleCode =
+        QStringLiteral("XDCLAB-KEY-") +
+        QString::fromLatin1(sampleJson.toBase64(QByteArray::Base64UrlEncoding |
+                                                QByteArray::OmitTrailingEquals));
+    QString decErr;
+    if (etcap::decodeActivationCodeToJson(sampleCode, &decErr) != sampleJson) {
+      return 26;
+    }
+  }
+
   return 0;
 }

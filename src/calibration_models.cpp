@@ -176,7 +176,10 @@ bool hasExactlyRequiredSamplesPerPoint(const std::vector<NinePointSample> &sampl
                                        QString *error) {
   if (samples.size() != static_cast<std::size_t>(kCalibrationRequiredSampleCount)) {
     if (error != nullptr) {
-      *error = QStringLiteral("校准模型必须使用 9×5=45 个样本，当前为 %1 个。")
+      *error = QStringLiteral("校准模型必须使用 %1×%2=%3 个样本，当前为 %4 个。")
+                   .arg(kCalibrationPointCount)
+                   .arg(kCalibrationSamplesRequiredPerPoint)
+                   .arg(kCalibrationRequiredSampleCount)
                    .arg(samples.size());
     }
     return false;
@@ -189,7 +192,9 @@ bool hasExactlyRequiredSamplesPerPoint(const std::vector<NinePointSample> &sampl
         sample.sampleIndex < 1 ||
         sample.sampleIndex > kCalibrationSamplesRequiredPerPoint) {
       if (error != nullptr) {
-        *error = QStringLiteral("校准样本必须覆盖九个点且每点编号为 1 到 5。");
+        *error = QStringLiteral("校准样本必须覆盖 %1 个点且每点编号为 1 到 %2。")
+                     .arg(kCalibrationPointCount)
+                     .arg(kCalibrationSamplesRequiredPerPoint);
       }
       return false;
     }

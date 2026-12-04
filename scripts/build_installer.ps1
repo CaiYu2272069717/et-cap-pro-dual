@@ -1,12 +1,12 @@
 param(
   [string]$OutputDir = "",
-  [string]$OutputBase = "XDCLAB-EyeTracking-Setup-20261130",
+  [string]$OutputBase = "XDCLAB-ProV1-Special-Setup-20261203",
   [switch]$SkipPortableRebuild
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$PortableDir = Join-Path $RepoRoot "dist\ET-Cap-Portable"
+$PortableDir = Join-Path $RepoRoot "dist\ET-Cap-ProV1-Special"
 if (!$OutputDir) {
   $OutputDir = Split-Path -Parent $RepoRoot
 }

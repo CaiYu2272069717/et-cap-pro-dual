@@ -36,7 +36,7 @@ int main(int argc, char **argv) {
         observedRawSequence.store(sequence);
       });
   QString startError;
-  if (!processor.start(etcap::EyeCameraRole::Left, &startError)) {
+  if (!processor.start(etcap::EyeCameraRole::Right, etcap::CameraModel::ProEye240, 640, 480, &startError)) {
     return fail(2, QStringLiteral("CPU fallback processor could not start: %1").arg(startError));
   }
   const QString backend = processor.backendName();
@@ -75,7 +75,7 @@ int main(int argc, char **argv) {
       result.error.contains(QStringLiteral("session is not loaded"), Qt::CaseInsensitive)) {
     return fail(6, QStringLiteral("CPU fallback inference failed: %1").arg(result.error));
   }
-  if (result.orientedFrame.size() != QSize(480, 360)) {
+  if (result.orientedFrame.size() != QSize(640, 480)) {
     return fail(7, QStringLiteral("Unexpected transformed frame size: %1x%2")
                        .arg(result.orientedFrame.width())
                        .arg(result.orientedFrame.height()));
