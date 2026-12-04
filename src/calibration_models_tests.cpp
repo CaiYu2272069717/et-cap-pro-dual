@@ -37,10 +37,10 @@ etcap::SceneCameraIntrinsics testIntrinsics() {
 std::vector<etcap::NinePointSample> makePinholeSamples() {
   std::vector<etcap::NinePointSample> samples;
   int pointIndex = 1;
-  for (int row = 0; row < 3; ++row) {
-    for (int column = 0; column < 3; ++column, ++pointIndex) {
-      const double x = (column - 1) * 0.15;
-      const double y = (row - 1) * 0.12;
+  for (int row = 0; row < 4; ++row) {
+    for (int column = 0; column < 4; ++column, ++pointIndex) {
+      const double x = (column - 1.5) * 0.12;
+      const double y = (row - 1.5) * 0.10;
       for (int sampleIndex = 1;
            sampleIndex <= etcap::kCalibrationSamplesRequiredPerPoint; ++sampleIndex) {
         etcap::NinePointSample sample;
@@ -62,10 +62,10 @@ std::vector<etcap::NinePointSample> makePinholeSamples() {
 std::vector<etcap::NinePointSample> makeQuadraticSamples() {
   std::vector<etcap::NinePointSample> samples;
   int pointIndex = 1;
-  for (int row = 0; row < 3; ++row) {
-    for (int column = 0; column < 3; ++column, ++pointIndex) {
-      const double phi = (column - 1) * 0.25;
-      const double theta = (row - 1) * 0.20;
+  for (int row = 0; row < 4; ++row) {
+    for (int column = 0; column < 4; ++column, ++pointIndex) {
+      const double phi = (column - 1.5) * 0.18;
+      const double theta = (row - 1.5) * 0.14;
       const double u = 960.0 + 520.0 * phi + 160.0 * theta + 700.0 * phi * theta +
                        220.0 * phi * phi;
       const double v = 540.0 + 90.0 * phi - 580.0 * theta + 420.0 * theta * theta;
@@ -174,8 +174,8 @@ void testMapT6SelectionAndSerialization() {
   const QString mapStatus = comparison.statusText();
   require(mapStatus.contains(QStringLiteral("MapT6")) && mapStatus.contains(QStringLiteral("二次模型")),
           "status text must report both model evaluations");
-  require(mapStatus.contains(QStringLiteral("留点验证 9 折/45 对")) &&
-              mapStatus.contains(QStringLiteral("最终拟合 45 对")),
+  require(mapStatus.contains(QStringLiteral("留点验证 16 折/80 对")) &&
+              mapStatus.contains(QStringLiteral("最终拟合 80 对")),
           "status text must state the leave-point-out validation and final refit counts");
 
   QTemporaryDir directory;
@@ -208,10 +208,10 @@ void testMapT6SelectionAndSerialization() {
   require(json.open(QIODevice::ReadOnly), "result json must be readable");
   const QByteArray jsonContents = json.readAll();
   require(jsonContents.contains("\"samples_per_point\": 5") &&
-              jsonContents.contains("\"validation_fold_count\": 9") &&
+              jsonContents.contains("\"validation_fold_count\": 16") &&
               jsonContents.contains("\"validation_p95_angular_error_deg\":") &&
               jsonContents.contains("\"p95_pixel_error_px\": 12.5") &&
-              jsonContents.contains("\"pixel_error_sample_count\": 45"),
+              jsonContents.contains("\"pixel_error_sample_count\": 80"),
           "result json must persist the five-sample leave-point-out protocol");
   const QJsonObject resultJson = QJsonDocument::fromJson(jsonContents).object();
   require(resultJson.value(QStringLiteral("near_eye_roi_stability_gate")).toString() ==
@@ -645,9 +645,9 @@ void testCyclopeanQuadraticFitsAndPredictsFusedNormal() {
               etcap::kCalibrationRequiredSampleCount &&
               model.mapping.report.trainingCount ==
               etcap::kCalibrationRequiredSampleCount &&
-              model.mapping.report.validationFoldCount == 9 &&
+              model.mapping.report.validationFoldCount == etcap::kCalibrationPointCount &&
               model.mapping.report.validationP95AngularErrorDeg < 1e-5,
-          "all three models must use the same 45 synchronized samples");
+          "all three models must use the same synchronized samples");
 
   const double phi = 0.125;
   const double sourceTheta = -0.08;
@@ -693,14 +693,14 @@ void testFiveSamplesUseLeaveOneCalibrationPointOutValidation() {
   const auto samples = makePinholeSamples();
   const etcap::ModelComparison comparison =
       etcap::fitAndSelectCalibrationModels(samples, testIntrinsics());
-  require(comparison.mapT6.report.validationFoldCount == 9,
+  require(comparison.mapT6.report.validationFoldCount == etcap::kCalibrationPointCount,
           "MapT6 must validate one held-out calibration point in every fold");
   require(comparison.mapT6.report.validationCount == etcap::kCalibrationRequiredSampleCount,
-          "MapT6 validation must include all five held-out samples from all nine points");
+          "MapT6 validation must include all five held-out samples from all points");
   require(comparison.mapT6.report.trainingCount == etcap::kCalibrationRequiredSampleCount,
           "the live MapT6 model must be refit using all five-per-point samples");
-  require(comparison.quadratic.report.validationFoldCount == 9,
-          "quadratic validation must use the same nine held-point folds");
+  require(comparison.quadratic.report.validationFoldCount == etcap::kCalibrationPointCount,
+          "quadratic validation must use the same held-point folds");
   require(comparison.quadratic.report.validationCount == etcap::kCalibrationRequiredSampleCount,
           "quadratic validation must include all five held-out samples from all nine points");
   require(comparison.quadratic.report.trainingCount == etcap::kCalibrationRequiredSampleCount,

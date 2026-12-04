@@ -123,9 +123,16 @@ std::vector<etcap::CameraDeviceInfo> enumerateDirectShowCameraDevices() {
             });
   int address = 1;
   for (const auto &dev : nativeDevices) {
-    if (!etcap::isKnownGlassesDevice(dev.vid, dev.pid) || dev.devicePath.empty() ||
+    if (dev.devicePath.empty() ||
         (!result.empty() &&
          etcap::sameDirectShowDevicePath(result.back().dshowDevicePath, dev.devicePath))) {
+      continue;
+    }
+    const bool knownGlasses = etcap::isKnownGlassesDevice(dev.vid, dev.pid);
+    const bool hasMjpg = !dev.mjpgModes.empty();
+    // Keep known glasses devices AND any USB camera exposing MJPG capabilities
+    // so alternate scene camera batches can be matched by capability or chosen manually.
+    if (!knownGlasses && !hasMjpg) {
       continue;
     }
     etcap::CameraDeviceInfo info;
@@ -139,6 +146,20 @@ std::vector<etcap::CameraDeviceInfo> enumerateDirectShowCameraDevices() {
     info.hardwareKit = etcap::classifyHardwareKit(dev.vid, dev.pid);
     info.cameraModel = etcap::classifyCameraByVidPid(dev.vid, dev.pid);
     info.backend = etcap::CaptureBackend::DirectShowNative;
+    for (const auto &mode : dev.mjpgModes) {
+      const bool isProEye240 =
+          (dev.vid == etcap::kProEyeCameraVid &&
+           (dev.pid == etcap::kProEyeCameraPid || dev.pid == etcap::kProIr1CameraPid ||
+            dev.pid == etcap::kProIr2CameraPid) &&
+           mode.width == 640 && mode.height == 480 && mode.fps == 24);
+      info.mjpgProfiles.push_back(etcap::CameraStreamProfile{
+          mode.width, mode.height, mode.fps, isProEye240 ? 240 : mode.fps, isProEye240});
+    }
+    if (info.cameraModel == etcap::CameraModel::Unknown) {
+      if (etcap::deviceHasMjpgMode(info, 1920, 1080) || etcap::deviceHasAnyHdMjpgMode(info)) {
+        info.cameraModel = etcap::CameraModel::Scene;
+      }
+    }
     result.push_back(std::move(info));
   }
 #endif
@@ -275,7 +296,7 @@ CameraSpec liteRightEye120CameraSpec() {
 CameraSpec proV1Scene1080pCameraSpec() {
   CameraSpec spec;
   spec.label = "Scene";
-  spec.product = "USB Camera";
+  spec.product = "";
   spec.vid = etcap::kProV1SceneCameraVid;
   spec.pid = etcap::kProV1SceneCameraPid;
   spec.width = 1920;
@@ -399,9 +420,7 @@ std::vector<CameraDeviceInfo> enumerateCameraDevices() {
   }
 #ifdef _WIN32
   // On Windows, DirectShow native capture is the primary backend for all usbvideo
-  // kits (Lite, Pro V1, Pro V2). Never fall back blindly to libuvc when DirectShow
-  // returns empty (e.g. during USB hot-plug while usbvideo is still registering),
-  // because libusb lists usbvideo devices that libuvc cannot open.
+  // kits. Never fall back blindly to libuvc when DirectShow returns empty during USB hot-plug.
   return enumerateDirectShowCameraDevices();
 #else
   return enumerateLibUvcCameraDevices();
@@ -411,6 +430,9 @@ std::vector<CameraDeviceInfo> enumerateCameraDevices() {
 std::vector<CameraStreamProfile> enumerateCameraStreamProfiles(const CameraDeviceInfo &device) {
   std::vector<CameraStreamProfile> profiles;
   if (device.backend == CaptureBackend::DirectShowNative) {
+    if (!device.mjpgProfiles.empty()) {
+      return device.mjpgProfiles;
+    }
     if (device.vid == kProSceneCameraVid && device.pid == kProSceneCameraPid) {
       profiles.push_back(CameraStreamProfile{1920, 1080, 30, 30, false});
     } else if (device.vid == kProEyeCameraVid &&
@@ -423,6 +445,9 @@ std::vector<CameraStreamProfile> enumerateCameraStreamProfiles(const CameraDevic
     } else if (device.vid == kLiteEyeCameraVid && device.pid == kLiteEyeCameraPid) {
       profiles.push_back(CameraStreamProfile{640, 480, 30, 30, false});
       profiles.push_back(CameraStreamProfile{320, 240, 120, 120, false});
+    } else {
+      profiles.push_back(CameraStreamProfile{1920, 1080, 30, 30, false});
+      profiles.push_back(CameraStreamProfile{1280, 720, 30, 30, false});
     }
     return profiles;
   }
@@ -648,24 +673,38 @@ void CameraCapture::runDirectShow() {
 #ifndef _WIN32
   runLibUvc();
 #else
+  int consecutiveFailures = 0;
+  bool forceFreshEnumeration = false;
   while (running_.load()) {
-    std::string devicePath = spec_.dshowDevicePath;
+    std::string devicePath = forceFreshEnumeration ? std::string{} : spec_.dshowDevicePath;
+    int effectiveVid = spec_.vid;
+    int effectivePid = spec_.pid;
     if (devicePath.empty()) {
       const auto devices = enumerateDirectShowCameraDevices();
-      const etcap::CameraDeviceInfo *matched = etcap::cameraDeviceForSpec(devices, spec_);
+      CameraSpec searchSpec = spec_;
+      if (forceFreshEnumeration) {
+        searchSpec.dshowDevicePath.clear();
+        searchSpec.bus = 0;
+        searchSpec.address = 0;
+      }
+      const etcap::CameraDeviceInfo *matched = etcap::cameraDeviceForSpec(devices, searchSpec);
       if (matched != nullptr) {
         devicePath = matched->dshowDevicePath;
+        effectiveVid = matched->vid;
+        effectivePid = matched->pid;
       }
     }
     if (devicePath.empty()) {
-      setDisconnected(spec_.label + " camera not found");
+      forceFreshEnumeration = true;
+      ++consecutiveFailures;
+      setDisconnected(spec_.label + " camera not found (retrying self-check)");
       waitForReconnectRetry();
       continue;
     }
 
     etcap::CameraBackendConfig cfg;
-    cfg.vid = spec_.vid;
-    cfg.pid = spec_.pid;
+    cfg.vid = effectiveVid;
+    cfg.pid = effectivePid;
     cfg.serial = spec_.serial;
     cfg.dshowAltName = devicePath;
     cfg.width = spec_.width;
@@ -678,9 +717,11 @@ void CameraCapture::runDirectShow() {
 
     etcap::NativeDirectShowBackend backend;
     std::string backendError;
+    std::atomic<bool> receivedAnyFrame{false};
     const bool started = backend.start(
         cfg,
-        [this](const etcap::RawFrameView &view) {
+        [this, &receivedAnyFrame](const etcap::RawFrameView &view) {
+          receivedAnyFrame.store(true, std::memory_order_relaxed);
           // DirectShow sample time is graph-local; leave hasCaptureTime=false so
           // scene_gaze_export aligns Scene and Eye on the unified host steady_clock.
           onRawFrame(view.data, view.bytes, view.width, view.height, view.sequence, false,
@@ -689,6 +730,9 @@ void CameraCapture::runDirectShow() {
         [&backendError](const std::string &err) { backendError = err; });
 
     if (!started) {
+      // Self-check failed to start: clear cached device path so next retry re-enumerates fresh PnP path.
+      forceFreshEnumeration = true;
+      ++consecutiveFailures;
       setDisconnected(backendError.empty() ? (spec_.label + " DirectShow start failed") : backendError);
       backend.stop();
       waitForReconnectRetry();
@@ -705,10 +749,17 @@ void CameraCapture::runDirectShow() {
     fpsStartSeconds_ = streamStartSeconds;
     fpsCount_.store(0);
     bool stalled = false;
+    bool firstFrameTimedOut = false;
 
     while (running_.load()) {
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
       const double now = etcap::nowSteadySeconds();
+      if (!receivedAnyFrame.load(std::memory_order_relaxed) &&
+          (now - streamStartSeconds) >= kStreamStallTimeoutSeconds) {
+        firstFrameTimedOut = true;
+        stalled = true;
+        break;
+      }
       if (etcap::cameraStreamStalled(lastFrameSeconds_.load(), now, kStreamStallTimeoutSeconds)) {
         stalled = true;
         break;
@@ -717,8 +768,16 @@ void CameraCapture::runDirectShow() {
 
     backend.stop();
     if (stalled && running_.load()) {
-      setDisconnected(spec_.label + " camera disconnected; retrying...");
+      // Re-enumerate fresh device paths on stall or first-frame timeout.
+      forceFreshEnumeration = true;
+      ++consecutiveFailures;
+      setDisconnected(firstFrameTimedOut
+                          ? (spec_.label + " first-frame self-check timeout; re-enumerating...")
+                          : (spec_.label + " camera disconnected; retrying..."));
       waitForReconnectRetry();
+    } else {
+      consecutiveFailures = 0;
+      forceFreshEnumeration = false;
     }
   }
 #endif

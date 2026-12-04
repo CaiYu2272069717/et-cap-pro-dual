@@ -82,37 +82,21 @@ void verifyPackagedSessionLayout(const std::filesystem::path &session,
               outputFiles.contains(QStringLiteral("recording-calibration-report.png")),
           "completed folder root must contain XDC, data CSV, and calibration report without loose raw files");
   const std::filesystem::path rawDir = session / etcap::kRawStreamsDirectoryName;
-  require(std::filesystem::is_directory(rawDir), "raw subfolder must exist");
-  const QStringList rawFiles =
-      QDir(QString::fromStdWString(rawDir.wstring()))
-          .entryList(QDir::Files | QDir::NoDotAndDotDot, QDir::Name);
-  require(rawFiles.size() == 6 &&
-              rawFiles.contains(QStringLiteral("Scene.mjpeg")) &&
-              rawFiles.contains(QStringLiteral("Scene_timestamps.csv")) &&
-              rawFiles.contains(QStringLiteral("Left Eye.mjpeg")) &&
-              rawFiles.contains(QStringLiteral("Left Eye_timestamps.csv")) &&
-              rawFiles.contains(QStringLiteral("Right Eye.mjpeg")) &&
-              rawFiles.contains(QStringLiteral("Right Eye_timestamps.csv")),
-          "raw subfolder must contain all scene/eye MJPEGs and timestamp CSVs");
-  QFile scene(QString::fromStdWString((rawDir / L"Scene.mjpeg").wstring()));
-  require(scene.open(QIODevice::ReadOnly) && scene.readAll() == QByteArrayLiteral("scene"),
-          "original scene MJPEG bytes must be preserved in raw subfolder");
-  QFile leftEye(QString::fromStdWString((rawDir / L"Left Eye.mjpeg").wstring()));
-  require(leftEye.open(QIODevice::ReadOnly) && leftEye.readAll() == QByteArrayLiteral("eye"),
-          "left eye MJPEG bytes must be preserved in raw subfolder");
-  QFile rightEye(QString::fromStdWString((rawDir / L"Right Eye.mjpeg").wstring()));
-  require(rightEye.open(QIODevice::ReadOnly) && rightEye.readAll() == QByteArrayLiteral("right"),
-          "right eye MJPEG bytes must be preserved in raw subfolder");
+  require(!std::filesystem::exists(rawDir),
+          "raw subfolder must be cleaned up after XDC packaging succeeds");
   QFile dataCsv(QString::fromStdWString((session / L"data.csv").wstring()));
   require(dataCsv.open(QIODevice::ReadOnly), "data CSV must exist");
   const QByteArray dataBytes = dataCsv.readAll();
   require(dataBytes.count('\n') == 2 && dataBytes.contains("0,100,10"),
           "data CSV must contain one row aligned to the scene frame");
-  require(!std::filesystem::exists(session / L"eye_tracking.csv") &&
+  require(!std::filesystem::exists(session / L"Scene.mjpeg") &&
+              !std::filesystem::exists(session / L"Left Eye.mjpeg") &&
+              !std::filesystem::exists(session / L"Right Eye.mjpeg") &&
+              !std::filesystem::exists(session / L"eye_tracking.csv") &&
               !std::filesystem::exists(session / L"right_eye_tracking.csv") &&
               !std::filesystem::exists(session / L"active_mapping.json") &&
               !std::filesystem::exists(session / L"calibration_mapping_report.png"),
-          "temporary intermediates must be removed");
+          "raw streams and temporary intermediates must be removed once packed into XDC");
   QString error;
   require(etcap::validateXdcArchive(result.xdcPath, &error), "final XDC must validate");
 }

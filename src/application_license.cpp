@@ -40,12 +40,15 @@ constexpr qint64 kClockStatePersistIntervalSeconds = 60;
 constexpr qint64 kMaximumClockStateBytes = 16 * 1024;
 constexpr auto kProductName = "XDCLAB Eye Tracking Lite";
 constexpr auto kLicenseFileName = "license.json";
-constexpr auto kClockStateFileName = "license-clock.dat";
+constexpr auto kClockStateFileName = "license-clock-prov1.dat";
+constexpr auto kTrialStateFileName = "trial-state-prov1.dat";
 constexpr auto kClockStateRegistryPath =
-    "HKEY_CURRENT_USER\\Software\\XDCLAB\\EyeTrackingLite";
-constexpr auto kClockStateRegistryValue = "licenseClockStateV1";
+    "HKEY_CURRENT_USER\\Software\\XDCLAB\\EyeTrackingProV1Special";
+constexpr auto kClockStateRegistryValue = "licenseClockStateProV1Special";
+constexpr auto kTrialStateRegistryValue = "trialStateProV1Special";
 constexpr auto kClockStateEntropy =
-    "XDCLAB.EyeTrackingLite.OfflineLicenseClock.V1";
+    "XDCLAB.EyeTrackingProV1Special.OfflineLicenseClock.V1";
+constexpr auto kActivationCodePrefix = "XDCLAB-KEY-";
 
 struct ParsedLicense {
   int schema = 0;
@@ -487,6 +490,179 @@ bool writeClockState(const ApplicationLicenseConfiguration &config,
   return true;
 }
 
+struct TrialStateReadResult {
+  bool present = false;
+  bool valid = false;
+  QDateTime activatedAtUtc;
+  QDateTime expiresAtUtc;
+  QString error;
+};
+
+QByteArray trialStateJson(const QDateTime &activatedAtUtc,
+                          const QDateTime &expiresAtUtc) {
+  QJsonObject object;
+  object.insert(QStringLiteral("schema"), 1);
+  object.insert(QStringLiteral("activated_at_utc"),
+                normalizedUtcText(activatedAtUtc));
+  object.insert(QStringLiteral("expires_at_utc"),
+                normalizedUtcText(expiresAtUtc));
+  return QJsonDocument(object).toJson(QJsonDocument::Compact);
+}
+
+TrialStateReadResult parseTrialStateJson(const QByteArray &json) {
+  TrialStateReadResult result;
+  result.present = true;
+  QJsonParseError parseError;
+  const QJsonDocument document = QJsonDocument::fromJson(json, &parseError);
+  if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+    result.error = QStringLiteral("试用状态格式损坏");
+    return result;
+  }
+  const QJsonObject object = document.object();
+  if (object.value(QStringLiteral("schema")).toInt(-1) != 1 ||
+      !object.value(QStringLiteral("activated_at_utc")).isString() ||
+      !object.value(QStringLiteral("expires_at_utc")).isString()) {
+    result.error = QStringLiteral("试用状态字段无效");
+    return result;
+  }
+  result.activatedAtUtc =
+      parseUtcText(object.value(QStringLiteral("activated_at_utc")).toString());
+  result.expiresAtUtc =
+      parseUtcText(object.value(QStringLiteral("expires_at_utc")).toString());
+  if (!result.activatedAtUtc.isValid() || !result.expiresAtUtc.isValid() ||
+      result.activatedAtUtc >= result.expiresAtUtc) {
+    result.error = QStringLiteral("试用状态时间范围无效");
+    return result;
+  }
+  result.valid = true;
+  return result;
+}
+
+QByteArray encodeProtectedPayload(const QByteArray &plain, bool protect,
+                                  QString *error) {
+  if (!protect) {
+    return plain;
+  }
+#ifdef Q_OS_WIN
+  return protectClockState(plain, error);
+#else
+  if (error != nullptr) {
+    *error = QStringLiteral("当前平台不支持安全的状态加密存储");
+  }
+  return {};
+#endif
+}
+
+QByteArray decodeProtectedPayload(const QByteArray &encoded, bool protect,
+                                  QString *error) {
+  if (encoded.isEmpty() || encoded.size() > kMaximumClockStateBytes) {
+    if (error != nullptr) {
+      *error = encoded.isEmpty() ? QStringLiteral("加密状态为空")
+                                 : QStringLiteral("加密状态大小无效");
+    }
+    return {};
+  }
+  if (!protect) {
+    return encoded;
+  }
+#ifdef Q_OS_WIN
+  return unprotectClockState(encoded, error);
+#else
+  if (error != nullptr) {
+    *error = QStringLiteral("当前平台不支持安全的状态解密");
+  }
+  return {};
+#endif
+}
+
+TrialStateReadResult readTrialStateFile(
+    const ApplicationLicenseConfiguration &config) {
+  TrialStateReadResult result;
+  if (config.trialStateFilePath.isEmpty()) {
+    return result;
+  }
+  QFile file(config.trialStateFilePath);
+  if (!file.exists()) {
+    return result;
+  }
+  result.present = true;
+  if (!file.open(QIODevice::ReadOnly)) {
+    result.error = QStringLiteral("无法读取试用状态：%1").arg(file.errorString());
+    return result;
+  }
+  const QByteArray plain =
+      decodeProtectedPayload(file.readAll(), config.protectClockState, &result.error);
+  if (plain.isEmpty()) {
+    return result;
+  }
+  return parseTrialStateJson(plain);
+}
+
+TrialStateReadResult readTrialStateRegistry(
+    const ApplicationLicenseConfiguration &config) {
+  TrialStateReadResult result;
+  if (!config.mirrorClockStateInRegistry ||
+      config.trialStateRegistryPath.isEmpty() ||
+      config.trialStateRegistryValue.isEmpty()) {
+    return result;
+  }
+  QSettings settings(config.trialStateRegistryPath, QSettings::NativeFormat);
+  if (!settings.contains(config.trialStateRegistryValue)) {
+    return result;
+  }
+  result.present = true;
+  const QByteArray encoded =
+      settings.value(config.trialStateRegistryValue).toByteArray();
+  const QByteArray plain =
+      decodeProtectedPayload(encoded, config.protectClockState, &result.error);
+  if (plain.isEmpty()) {
+    return result;
+  }
+  return parseTrialStateJson(plain);
+}
+
+bool writeTrialState(const ApplicationLicenseConfiguration &config,
+                     const QDateTime &activatedAtUtc,
+                     const QDateTime &expiresAtUtc, QString *error) {
+  const QByteArray encoded = encodeProtectedPayload(
+      trialStateJson(activatedAtUtc, expiresAtUtc), config.protectClockState,
+      error);
+  if (encoded.isEmpty()) {
+    return false;
+  }
+  if (!config.trialStateFilePath.isEmpty()) {
+    const QFileInfo stateInfo(config.trialStateFilePath);
+    if (!QDir().mkpath(stateInfo.absolutePath())) {
+      if (error != nullptr) {
+        *error = QStringLiteral("无法创建试用状态目录");
+      }
+      return false;
+    }
+    QSaveFile file(config.trialStateFilePath);
+    if (!file.open(QIODevice::WriteOnly) ||
+        file.write(encoded) != encoded.size() || !file.commit()) {
+      if (error != nullptr) {
+        *error = QStringLiteral("无法保存试用状态：%1").arg(file.errorString());
+      }
+      return false;
+    }
+  }
+  if (config.mirrorClockStateInRegistry &&
+      !config.trialStateRegistryPath.isEmpty() &&
+      !config.trialStateRegistryValue.isEmpty()) {
+    QSettings settings(config.trialStateRegistryPath, QSettings::NativeFormat);
+    settings.setValue(config.trialStateRegistryValue, encoded);
+    settings.sync();
+    if (settings.status() != QSettings::NoError) {
+      if (error != nullptr) {
+        *error = QStringLiteral("无法保存试用状态注册表镜像");
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
 ApplicationLicenseStatus statusForParsedLicense(
     const ParsedLicense &license, const ApplicationLicenseConfiguration &config,
     const QString &localMachineCode) {
@@ -508,15 +684,26 @@ ApplicationLicenseStatus statusForParsedLicense(
 ApplicationLicenseConfiguration defaultApplicationLicenseConfiguration() {
   ApplicationLicenseConfiguration config;
   const QString appDirectory = QCoreApplication::applicationDirPath();
+  const QString localDataDir =
+      QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation))
+          .absolutePath();
+  config.userLicenseFilePath =
+      QDir(localDataDir).filePath(QString::fromLatin1(kLicenseFileName));
   const QString adjacentPath =
       QDir(appDirectory).filePath(QString::fromLatin1(kLicenseFileName));
+  const QString assetsPath =
+      QDir(appDirectory).filePath(QStringLiteral("assets/license.json"));
   const QString parentPath = QDir::cleanPath(
       QDir(appDirectory).filePath(QStringLiteral("../license.json")));
   const QString programDataPath =
       QDir(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation))
-          .filePath(QStringLiteral("XDCLAB/EyeTrackingLite/license.json"));
-  if (QFileInfo::exists(adjacentPath)) {
+          .filePath(QStringLiteral("XDCLAB/EyeTrackingProV1Special/license.json"));
+  if (QFileInfo::exists(config.userLicenseFilePath)) {
+    config.licenseFilePath = config.userLicenseFilePath;
+  } else if (QFileInfo::exists(adjacentPath)) {
     config.licenseFilePath = adjacentPath;
+  } else if (QFileInfo::exists(assetsPath)) {
+    config.licenseFilePath = assetsPath;
   } else if (QFileInfo::exists(parentPath)) {
     config.licenseFilePath = parentPath;
   } else if (QFileInfo::exists(programDataPath)) {
@@ -525,12 +712,17 @@ ApplicationLicenseConfiguration defaultApplicationLicenseConfiguration() {
     config.licenseFilePath = adjacentPath;
   }
   config.clockStateFilePath =
-      QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation))
-          .filePath(QString::fromLatin1(kClockStateFileName));
+      QDir(localDataDir).filePath(QString::fromLatin1(kClockStateFileName));
   config.clockStateRegistryPath =
       QString::fromLatin1(kClockStateRegistryPath);
   config.clockStateRegistryValue =
       QString::fromLatin1(kClockStateRegistryValue);
+  config.trialStateFilePath =
+      QDir(localDataDir).filePath(QString::fromLatin1(kTrialStateFileName));
+  config.trialStateRegistryPath =
+      QString::fromLatin1(kClockStateRegistryPath);
+  config.trialStateRegistryValue =
+      QString::fromLatin1(kTrialStateRegistryValue);
   config.publicKeyModulus = QByteArray::fromBase64(
       QByteArray(kApplicationLicensePublicModulusBase64));
   config.publicKeyExponent = QByteArray::fromBase64(
@@ -662,6 +854,157 @@ ApplicationLicenseGuard::ApplicationLicenseGuard(
     ApplicationLicenseConfiguration configuration)
     : configuration_(std::move(configuration)) {}
 
+void ApplicationLicenseGuard::setLicenseFilePath(const QString &path) {
+  configuration_.licenseFilePath = path;
+}
+
+bool ApplicationLicenseGuard::checkAndPersistClockHighWater(
+    const QDateTime &effectiveTime, ApplicationLicenseStatus *status) {
+  if (!clockStateLoaded_) {
+    const ClockStateReadResult fileState = readClockStateFile(configuration_);
+    const ClockStateReadResult registryState =
+        readClockStateRegistry(configuration_);
+    if ((fileState.present && !fileState.valid) ||
+        (registryState.present && !registryState.valid)) {
+      clockStateError_ = !fileState.valid && fileState.present
+                             ? fileState.error
+                             : registryState.error;
+    } else {
+      if (fileState.valid) {
+        persistedHighWaterUtc_ = fileState.highWaterUtc;
+      }
+      if (registryState.valid &&
+          (!persistedHighWaterUtc_.isValid() ||
+           registryState.highWaterUtc > persistedHighWaterUtc_)) {
+        persistedHighWaterUtc_ = registryState.highWaterUtc;
+      }
+    }
+    clockStateLoaded_ = true;
+  }
+  if (!clockStateError_.isEmpty()) {
+    status->reason = ApplicationLockReason::ClockStateUnavailable;
+    status->diagnostic = clockStateError_;
+    return false;
+  }
+
+  QDateTime trustedHighWaterUtc = persistedHighWaterUtc_;
+  if (sessionHighWaterUtc_.isValid() &&
+      (!trustedHighWaterUtc.isValid() ||
+       sessionHighWaterUtc_ > trustedHighWaterUtc)) {
+    trustedHighWaterUtc = sessionHighWaterUtc_;
+  }
+  if (trustedHighWaterUtc.isValid() &&
+      effectiveTime.addSecs(kClockRollbackToleranceSeconds) <
+          trustedHighWaterUtc) {
+    status->reason = ApplicationLockReason::ClockRollback;
+    status->diagnostic = QStringLiteral("系统时间早于本机已记录的可信时间 %1")
+                             .arg(normalizedUtcText(trustedHighWaterUtc));
+    return false;
+  }
+
+  if (!sessionHighWaterUtc_.isValid() || effectiveTime > sessionHighWaterUtc_) {
+    sessionHighWaterUtc_ = effectiveTime;
+  }
+  const bool persistenceDue =
+      !lastPersistedUtc_.isValid() ||
+      lastPersistedUtc_.secsTo(sessionHighWaterUtc_) >=
+          kClockStatePersistIntervalSeconds ||
+      !persistedHighWaterUtc_.isValid();
+  if (persistenceDue) {
+    QString persistError;
+    if (!writeClockState(configuration_, sessionHighWaterUtc_, &persistError)) {
+      status->reason = ApplicationLockReason::ClockStateUnavailable;
+      status->diagnostic = persistError;
+      return false;
+    }
+    persistedHighWaterUtc_ = sessionHighWaterUtc_;
+    lastPersistedUtc_ = sessionHighWaterUtc_;
+  }
+  return true;
+}
+
+ApplicationLicenseStatus ApplicationLicenseGuard::evaluateAutoTrial(
+    const QDateTime &effectiveTime, const QString &localMachineCode) {
+  ApplicationLicenseStatus status;
+  status.localMachineCode = localMachineCode;
+  status.licenseId = QStringLiteral("TRIAL-%1D").arg(std::max(1, configuration_.autoTrialDays));
+  status.customer = QStringLiteral("首次启动自动试用");
+
+  const TrialStateReadResult fileState = readTrialStateFile(configuration_);
+  const TrialStateReadResult regState = readTrialStateRegistry(configuration_);
+  if ((fileState.present && !fileState.valid) ||
+      (regState.present && !regState.valid)) {
+    status.reason = ApplicationLockReason::ClockStateUnavailable;
+    status.diagnostic = (fileState.present && !fileState.valid)
+                            ? fileState.error
+                            : regState.error;
+    return status;
+  }
+
+  QDateTime activatedAtUtc;
+  QDateTime expiresAtUtc;
+  bool needsPersist = false;
+  if (!fileState.present && !regState.present) {
+    // First launch on this machine: auto-activate for N days from now.
+    activatedAtUtc = effectiveTime;
+    expiresAtUtc = effectiveTime.addDays(std::max(1, configuration_.autoTrialDays));
+    needsPersist = true;
+  } else if (fileState.valid && regState.valid) {
+    // Take earliest activation & earliest expiry so tampering one copy cannot extend trial.
+    activatedAtUtc = std::min(fileState.activatedAtUtc, regState.activatedAtUtc);
+    expiresAtUtc = std::min(fileState.expiresAtUtc, regState.expiresAtUtc);
+    if (fileState.activatedAtUtc != regState.activatedAtUtc ||
+        fileState.expiresAtUtc != regState.expiresAtUtc) {
+      needsPersist = true;
+    }
+  } else {
+    // One copy was deleted; trust and restore from the intact surviving copy.
+    const TrialStateReadResult &surviving = fileState.valid ? fileState : regState;
+    activatedAtUtc = surviving.activatedAtUtc;
+    expiresAtUtc = surviving.expiresAtUtc;
+    needsPersist = true;
+  }
+
+  if (needsPersist) {
+    QString writeErr;
+    if (!writeTrialState(configuration_, activatedAtUtc, expiresAtUtc, &writeErr)) {
+      status.reason = ApplicationLockReason::ClockStateUnavailable;
+      status.diagnostic = writeErr;
+      return status;
+    }
+  }
+
+  status.issuedAtUtc = activatedAtUtc;
+  status.notBeforeUtc = activatedAtUtc;
+  status.expiresAtUtc = expiresAtUtc;
+
+  if (effectiveTime.addSecs(kClockRollbackToleranceSeconds) < activatedAtUtc) {
+    status.reason = ApplicationLockReason::ClockRollback;
+    status.diagnostic = QStringLiteral("系统时间早于首次激活时间 %1")
+                            .arg(normalizedUtcText(activatedAtUtc));
+    return status;
+  }
+  if (!checkAndPersistClockHighWater(effectiveTime, &status)) {
+    return status;
+  }
+  if (effectiveTime >= expiresAtUtc) {
+    status.reason = ApplicationLockReason::LicenseExpired;
+    return status;
+  }
+
+  status.reason = ApplicationLockReason::None;
+  const qint64 millisecondsRemaining = effectiveTime.msecsTo(expiresAtUtc);
+  status.secondsRemaining =
+      (millisecondsRemaining + kMillisecondsPerSecond - 1) /
+      kMillisecondsPerSecond;
+  const qint64 roundedDays =
+      (status.secondsRemaining + kSecondsPerDay - 1) / kSecondsPerDay;
+  status.daysRemaining = static_cast<int>(std::min<qint64>(
+      roundedDays, std::numeric_limits<int>::max()));
+  status.warning = false;
+  return status;
+}
+
 ApplicationLicenseStatus
 ApplicationLicenseGuard::evaluate(const QDateTime &now) {
   const QDateTime effectiveTime =
@@ -683,10 +1026,23 @@ ApplicationLicenseGuard::evaluate(const QDateTime &now) {
     return status;
   }
 
+  // If no explicit file exists at licenseFilePath, check userLicenseFilePath (for installed renewal keys).
+  if (configuration_.licenseDocumentOverrideForTest.isEmpty() &&
+      !QFileInfo::exists(configuration_.licenseFilePath) &&
+      !configuration_.userLicenseFilePath.isEmpty() &&
+      QFileInfo::exists(configuration_.userLicenseFilePath)) {
+    configuration_.licenseFilePath = configuration_.userLicenseFilePath;
+    status.licenseFilePath = configuration_.licenseFilePath;
+  }
+
   QString readError;
   const QByteArray document = readLicenseDocument(configuration_, &readError);
   if (document.isEmpty()) {
-    status.reason = QFileInfo::exists(configuration_.licenseFilePath)
+    const bool filePresent = QFileInfo::exists(configuration_.licenseFilePath);
+    if (!filePresent && configuration_.autoTrialEnabled) {
+      return evaluateAutoTrial(effectiveTime, status.localMachineCode);
+    }
+    status.reason = filePresent
                         ? ApplicationLockReason::LicenseInvalid
                         : ApplicationLockReason::LicenseMissing;
     status.diagnostic = readError;
@@ -739,65 +1095,8 @@ ApplicationLicenseGuard::evaluate(const QDateTime &now) {
     return status;
   }
 
-  if (!clockStateLoaded_) {
-    const ClockStateReadResult fileState = readClockStateFile(configuration_);
-    const ClockStateReadResult registryState =
-        readClockStateRegistry(configuration_);
-    if ((fileState.present && !fileState.valid) ||
-        (registryState.present && !registryState.valid)) {
-      clockStateError_ = !fileState.valid && fileState.present
-                             ? fileState.error
-                             : registryState.error;
-    } else {
-      if (fileState.valid) {
-        persistedHighWaterUtc_ = fileState.highWaterUtc;
-      }
-      if (registryState.valid &&
-          (!persistedHighWaterUtc_.isValid() ||
-           registryState.highWaterUtc > persistedHighWaterUtc_)) {
-        persistedHighWaterUtc_ = registryState.highWaterUtc;
-      }
-    }
-    clockStateLoaded_ = true;
-  }
-  if (!clockStateError_.isEmpty()) {
-    status.reason = ApplicationLockReason::ClockStateUnavailable;
-    status.diagnostic = clockStateError_;
+  if (!checkAndPersistClockHighWater(effectiveTime, &status)) {
     return status;
-  }
-
-  QDateTime trustedHighWaterUtc = persistedHighWaterUtc_;
-  if (sessionHighWaterUtc_.isValid() &&
-      (!trustedHighWaterUtc.isValid() ||
-       sessionHighWaterUtc_ > trustedHighWaterUtc)) {
-    trustedHighWaterUtc = sessionHighWaterUtc_;
-  }
-  if (trustedHighWaterUtc.isValid() &&
-      effectiveTime.addSecs(kClockRollbackToleranceSeconds) <
-          trustedHighWaterUtc) {
-    status.reason = ApplicationLockReason::ClockRollback;
-    status.diagnostic = QStringLiteral("系统时间早于本机已记录的可信时间 %1")
-                            .arg(normalizedUtcText(trustedHighWaterUtc));
-    return status;
-  }
-
-  if (!sessionHighWaterUtc_.isValid() || effectiveTime > sessionHighWaterUtc_) {
-    sessionHighWaterUtc_ = effectiveTime;
-  }
-  const bool persistenceDue =
-      !lastPersistedUtc_.isValid() ||
-      lastPersistedUtc_.secsTo(sessionHighWaterUtc_) >=
-          kClockStatePersistIntervalSeconds ||
-      !persistedHighWaterUtc_.isValid();
-  if (persistenceDue) {
-    QString persistError;
-    if (!writeClockState(configuration_, sessionHighWaterUtc_, &persistError)) {
-      status.reason = ApplicationLockReason::ClockStateUnavailable;
-      status.diagnostic = persistError;
-      return status;
-    }
-    persistedHighWaterUtc_ = sessionHighWaterUtc_;
-    lastPersistedUtc_ = sessionHighWaterUtc_;
   }
 
   if (effectiveTime >= license.expiresAtUtc) {
@@ -820,6 +1119,79 @@ ApplicationLicenseGuard::evaluate(const QDateTime &now) {
       static_cast<qint64>(kApplicationLicenseWarningDays) *
           kMillisecondsPerDay;
   return status;
+}
+
+QByteArray decodeActivationCodeToJson(const QString &codeOrJson, QString *error) {
+  const QString trimmed = codeOrJson.trimmed();
+  if (trimmed.isEmpty()) {
+    if (error != nullptr) *error = QStringLiteral("授权码为空");
+    return {};
+  }
+  if (trimmed.startsWith(QLatin1Char('{'))) {
+    return trimmed.toUtf8();
+  }
+  QString compact = trimmed;
+  compact.remove(QRegularExpression(QStringLiteral("\\s+")));
+  const QString prefix = QString::fromLatin1(kActivationCodePrefix);
+  if (compact.startsWith(prefix, Qt::CaseInsensitive)) {
+    compact = compact.mid(prefix.size());
+  }
+  QByteArray decoded = QByteArray::fromBase64(
+      compact.toLatin1(), QByteArray::Base64UrlEncoding);
+  if (!decoded.trimmed().startsWith('{')) {
+    decoded = QByteArray::fromBase64(compact.toLatin1());
+  }
+  if (!decoded.trimmed().startsWith('{')) {
+    if (error != nullptr) *error = QStringLiteral("无法识别的授权码格式，请检查是否复制完整");
+    return {};
+  }
+  return decoded;
+}
+
+bool installSignedLicenseFromInput(const QString &codeOrJson,
+                                   const ApplicationLicenseConfiguration &config,
+                                   ApplicationLicenseStatus *outStatus,
+                                   QString *error) {
+  QString decodeErr;
+  const QByteArray jsonDoc = decodeActivationCodeToJson(codeOrJson, &decodeErr);
+  if (jsonDoc.isEmpty()) {
+    if (error != nullptr) *error = decodeErr;
+    return false;
+  }
+  ApplicationLicenseConfiguration verifyConfig = config;
+  verifyConfig.bypassLicenseCheck = false;
+  verifyConfig.autoTrialEnabled = false;
+  verifyConfig.licenseDocumentOverrideForTest = jsonDoc;
+  ApplicationLicenseGuard verifier(verifyConfig);
+  const ApplicationLicenseStatus status = verifier.evaluate();
+  if (outStatus != nullptr) {
+    *outStatus = status;
+  }
+  if (status.locked()) {
+    if (error != nullptr) {
+      *error = status.diagnostic.isEmpty()
+                   ? applicationLockDescriptionText(status)
+                   : status.diagnostic;
+    }
+    return false;
+  }
+  const QString targetPath = !config.userLicenseFilePath.isEmpty()
+                                 ? config.userLicenseFilePath
+                                 : config.licenseFilePath;
+  const QFileInfo info(targetPath);
+  if (!QDir().mkpath(info.absolutePath())) {
+    if (error != nullptr) *error = QStringLiteral("无法创建授权保存目录");
+    return false;
+  }
+  QSaveFile out(targetPath);
+  if (!out.open(QIODevice::WriteOnly) || out.write(jsonDoc) != jsonDoc.size() ||
+      !out.commit()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("无法写入授权文件：%1").arg(out.errorString());
+    }
+    return false;
+  }
+  return true;
 }
 
 QString applicationLicenseWarningText(const ApplicationLicenseStatus &status) {

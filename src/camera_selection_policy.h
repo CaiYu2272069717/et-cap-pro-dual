@@ -35,8 +35,160 @@ inline bool sameDirectShowDevicePath(const std::string &first, const std::string
          canonicalDirectShowDevicePath(first) == canonicalDirectShowDevicePath(second);
 }
 
+inline std::string lowerAsciiCopy(std::string text) {
+  for (char &ch : text) {
+    if (ch >= 'A' && ch <= 'Z') {
+      ch = static_cast<char>(ch + ('a' - 'A'));
+    }
+  }
+  return text;
+}
+
+inline bool isKnownOtherGlassesEyeCamera(const CameraDeviceInfo &device) {
+  return (device.vid == kProEyeCameraVid &&
+          (device.pid == kProIr1CameraPid || device.pid == kProIr2CameraPid)) ||
+         (device.vid == kLiteEyeCameraVid && device.pid == kLiteEyeCameraPid);
+}
+
+inline bool isBuiltInOrVirtualCamera(const CameraDeviceInfo &device) {
+  if ((device.vid == kProSceneCameraVid &&
+       (device.pid == kProSceneCameraPid || device.pid == kProIr1CameraPid ||
+        device.pid == kProIr2CameraPid || device.pid == kProEyeCameraPid)) ||
+      (device.vid == kLiteSceneCameraVid && device.pid == kLiteSceneCameraPid) ||
+      (device.vid == kLegacySceneCameraVid && device.pid == kLegacySceneCameraPid) ||
+      (device.vid == kLiteEyeCameraVid && device.pid == kLiteEyeCameraPid)) {
+    return false;
+  }
+  switch (device.vid) {
+  case 0x174F:
+  case 0x04F2:
+  case 0x13D3:
+  case 0x5986:
+  case 0x0BDA:
+  case 0x064E:
+  case 0x1BCF:
+  case 0x2B7E:
+  case 0x30C9:
+  case 0x3277:
+  case 0x0408:
+  case 0x05C8:
+    return true;
+  default:
+    break;
+  }
+  const std::string name = lowerAsciiCopy(device.product);
+  static const char *const kExcludedKeywords[] = {
+      "integrated", "facetime", "virtual", "obs ", "obs-camera",
+      "snap camera", "manycam", "droidcam", "iriun", "chicony", "windows hello",
+      "hp wide", "hp truevision", "hp hd", "dell webcam", "lenovo easycamera",
+      "front camera", "rear camera", "built-in", "laptop"};
+  for (const char *kw : kExcludedKeywords) {
+    if (name.find(kw) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+inline bool deviceHasMjpgMode(const CameraDeviceInfo &device, int width, int height,
+                              int minFps = 0, int maxFps = 1000) {
+  return std::any_of(device.mjpgProfiles.begin(), device.mjpgProfiles.end(),
+                     [width, height, minFps, maxFps](const CameraStreamProfile &p) {
+                       const int fps = p.descriptorFps > 0 ? p.descriptorFps : p.actualFps;
+                       return p.width == width && p.height == height &&
+                              (minFps <= 0 || fps >= minFps) && fps <= maxFps;
+                     });
+}
+
+inline bool deviceHasAnyHdMjpgMode(const CameraDeviceInfo &device) {
+  return std::any_of(device.mjpgProfiles.begin(), device.mjpgProfiles.end(),
+                     [](const CameraStreamProfile &p) {
+                       return p.width >= 1280 && p.height >= 720;
+                     });
+}
+
+inline bool isProV1EyeCamera(const CameraDeviceInfo &device) {
+  if (device.vid == kProV1EyeCameraVid && device.pid == kProV1EyeCameraPid) {
+    return true;
+  }
+  if (!isBuiltInOrVirtualCamera(device) && !isKnownOtherGlassesEyeCamera(device) &&
+      device.vid == kProV1EyeCameraVid && device.pid != kProSceneCameraPid &&
+      deviceHasMjpgMode(device, 640, 480, 20, 26) &&
+      !deviceHasMjpgMode(device, 1920, 1080)) {
+    return true;
+  }
+  return false;
+}
+
+inline const CameraDeviceInfo *selectBestProV1EyeDevice(
+    const std::vector<CameraDeviceInfo> &devices) {
+  for (const CameraDeviceInfo &device : devices) {
+    if (device.vid == kProV1EyeCameraVid && device.pid == kProV1EyeCameraPid) {
+      return &device;
+    }
+  }
+  for (const CameraDeviceInfo &device : devices) {
+    if (isProV1EyeCamera(device)) {
+      return &device;
+    }
+  }
+  return nullptr;
+}
+
+// 3-tier Pro V1 Scene matcher (strictly avoids stealing another plugged kit's scene camera):
+//   Tier 1: Exact Pro V1 scene (0EDC:2B10).
+//   Tier 2: External non-eye, non-built-in, non-other-kit UVC camera exposing 1920x1080 MJPG.
+//   Tier 3: External non-eye, non-built-in, non-other-kit UVC camera exposing >= 1280x720 MJPG.
+inline const CameraDeviceInfo *selectBestProV1SceneDevice(
+    const std::vector<CameraDeviceInfo> &devices) {
+  for (const CameraDeviceInfo &device : devices) {
+    if (device.vid == kProV1SceneCameraVid && device.pid == kProV1SceneCameraPid) {
+      return &device;
+    }
+  }
+  if (selectBestProV1EyeDevice(devices) == nullptr) {
+    return nullptr;
+  }
+  const auto isOtherKitScene = [](const CameraDeviceInfo &d) {
+    return (d.vid == kProSceneCameraVid && d.pid == kProSceneCameraPid) ||
+           (d.vid == kLiteSceneCameraVid && d.pid == kLiteSceneCameraPid);
+  };
+  const CameraDeviceInfo *best1080 = nullptr;
+  int best1080FpsDelta = std::numeric_limits<int>::max();
+  for (const CameraDeviceInfo &device : devices) {
+    if (isProV1EyeCamera(device) || isKnownOtherGlassesEyeCamera(device) ||
+        isBuiltInOrVirtualCamera(device) || isOtherKitScene(device)) {
+      continue;
+    }
+    for (const CameraStreamProfile &p : device.mjpgProfiles) {
+      if (p.width == 1920 && p.height == 1080) {
+        const int fps = p.descriptorFps > 0 ? p.descriptorFps : p.actualFps;
+        const int delta = std::abs(fps - 30);
+        if (best1080 == nullptr || delta < best1080FpsDelta) {
+          best1080 = &device;
+          best1080FpsDelta = delta;
+        }
+      }
+    }
+  }
+  if (best1080 != nullptr) {
+    return best1080;
+  }
+  for (const CameraDeviceInfo &device : devices) {
+    if (isProV1EyeCamera(device) || isKnownOtherGlassesEyeCamera(device) ||
+        isBuiltInOrVirtualCamera(device) || isOtherKitScene(device)) {
+      continue;
+    }
+    if (deviceHasAnyHdMjpgMode(device)) {
+      return &device;
+    }
+  }
+  return nullptr;
+}
+
 // Match the expected USB topology, not camera names or the order Windows enumerates them.
 // An already selected, still complete kit takes precedence over newly attached kits.
+// Supports Pro V2 (OneToThreePro), Pro V1 (with MJPG capability scene fallback), and 3-USB Lite.
 inline HardwareKit autoSelectHardwareKit(const std::vector<CameraDeviceInfo> &devices,
                                         HardwareKit connectedKit, bool binocular) {
   const auto has = [&devices](int vid, int pid) {
@@ -64,8 +216,8 @@ inline HardwareKit autoSelectHardwareKit(const std::vector<CameraDeviceInfo> &de
   const bool proV2Ready = has(kProSceneCameraVid, kProSceneCameraPid) &&
                           has(kProEyeCameraVid, kProIr1CameraPid) &&
                           (!binocular || has(kProEyeCameraVid, kProIr2CameraPid));
-  const bool proV1Ready = has(kProV1SceneCameraVid, kProV1SceneCameraPid) &&
-                          has(kProV1EyeCameraVid, kProV1EyeCameraPid);
+  const bool proV1Ready = selectBestProV1EyeDevice(devices) != nullptr &&
+                          selectBestProV1SceneDevice(devices) != nullptr;
   const bool liteReady = has(kLiteSceneCameraVid, kLiteSceneCameraPid) &&
                          firstLiteEye != nullptr && (!binocular || hasSecondLiteEye);
   if ((connectedKit == HardwareKit::OneToThreePro && proV2Ready) ||
@@ -85,9 +237,16 @@ inline int automaticEyeCameraMatchIndex(bool rightEye, bool channelsSwapped = fa
 }
 
 inline bool isSupportedSceneCamera(const CameraDeviceInfo &device) {
-  return (device.vid == 0x10BB && device.pid == 0x2B08) ||
-         (device.vid == 0x0EDC && device.pid == 0x2B10) ||
-         (device.vid == 0x0BDE && device.pid == 0xB740);
+  if ((device.vid == 0x10BB && device.pid == 0x2B08) ||
+      (device.vid == 0x0EDC && device.pid == 0x2B10) ||
+      (device.vid == 0x0BDE && device.pid == 0xB740)) {
+    return true;
+  }
+  if (isProV1EyeCamera(device) || isKnownOtherGlassesEyeCamera(device) ||
+      isBuiltInOrVirtualCamera(device)) {
+    return false;
+  }
+  return deviceHasAnyHdMjpgMode(device);
 }
 
 inline bool cameraDeviceMatchesSpec(const CameraDeviceInfo &device, const CameraSpec &spec) {
@@ -123,6 +282,14 @@ inline bool cameraDeviceMatchesSpec(const CameraDeviceInfo &device, const Camera
 
 inline const CameraDeviceInfo *cameraDeviceForSpec(const std::vector<CameraDeviceInfo> &devices,
                                                     const CameraSpec &spec) {
+  // For Pro V1 Scene in automatic mode, allow 3-tier MJPG capability matching across batches.
+  if (spec.label == "Scene" && spec.hardwareKit == HardwareKit::ProV1 &&
+      spec.dshowDevicePath.empty() && spec.bus == 0 && spec.address == 0 &&
+      spec.serial.empty()) {
+    if (const CameraDeviceInfo *bestScene = selectBestProV1SceneDevice(devices)) {
+      return bestScene;
+    }
+  }
   std::vector<const CameraDeviceInfo *> matches;
   for (const CameraDeviceInfo &device : devices) {
     if (cameraDeviceMatchesSpec(device, spec)) {

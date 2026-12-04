@@ -2,12 +2,16 @@
 
 #include "window_chrome.h"
 
+#include <QtCore/QDir>
 #include <QtCore/QEvent>
+#include <QtCore/QFileInfo>
 #include <QtCore/QObject>
 #include <QtGui/QFont>
 #include <QtWidgets/QApplication>
+#include <QtWidgets/QComboBox>
 #include <QtWidgets/QDialog>
 #include <QtWidgets/QFileDialog>
+#include <QtWidgets/QLineEdit>
 
 namespace {
 
@@ -82,6 +86,7 @@ QString sharedDialogStyleSheet() {
       color: #ededee;
       border: 1px solid #3b3b3f;
       border-radius: 0px;
+      font-size: 15px;
       selection-background-color: #ee2631;
       selection-color: #ffffff;
     }
@@ -230,6 +235,52 @@ void applyApplicationDialogTheme(QDialog *dialog) {
   }
 }
 
+void enableEditableLookInPath(QFileDialog *dialog, bool allowDirectFileSelect) {
+  if (dialog == nullptr) {
+    return;
+  }
+  auto *lookInCombo = dialog->findChild<QComboBox *>(QStringLiteral("lookInCombo"));
+  if (lookInCombo == nullptr) {
+    return;
+  }
+  lookInCombo->setEditable(true);
+  lookInCombo->setInsertPolicy(QComboBox::NoInsert);
+  lookInCombo->setFont(dialog->font());
+  QLineEdit *edit = lookInCombo->lineEdit();
+  if (edit == nullptr) {
+    return;
+  }
+  edit->setFont(dialog->font());
+  edit->setStyleSheet(QStringLiteral(
+      "QLineEdit { font-size: 15px; padding: 0 6px; background: #171719; color: #ededee; border: none; }"));
+  edit->setPlaceholderText(QStringLiteral("可自由输入或粘贴文件夹路径后按回车跳转"));
+  edit->setText(QDir::toNativeSeparators(dialog->directory().absolutePath()));
+  QObject::connect(dialog, &QFileDialog::directoryEntered, edit,
+                   [edit](const QString &dir) {
+                     edit->setText(QDir::toNativeSeparators(dir));
+                   });
+  QObject::connect(edit, &QLineEdit::returnPressed, dialog,
+                   [dialog, edit, allowDirectFileSelect] {
+                     QString raw = edit->text().trimmed();
+                     if (raw.size() >= 2 && raw.startsWith(QLatin1Char('"')) &&
+                         raw.endsWith(QLatin1Char('"'))) {
+                       raw = raw.mid(1, raw.size() - 2).trimmed();
+                     }
+                     if (raw.isEmpty()) {
+                       return;
+                     }
+                     const QFileInfo info(raw);
+                     if (info.exists() && info.isDir()) {
+                       dialog->setDirectory(info.absoluteFilePath());
+                       edit->setText(QDir::toNativeSeparators(info.absoluteFilePath()));
+                     } else if (allowDirectFileSelect && info.exists() && info.isFile()) {
+                       dialog->setDirectory(info.absolutePath());
+                       dialog->selectFile(info.fileName());
+                       static_cast<QDialog *>(dialog)->accept();
+                     }
+                   });
+}
+
 void applyApplicationFileDialogTheme(QFileDialog *dialog) {
   if (dialog == nullptr) {
     return;
@@ -252,6 +303,7 @@ QString chooseApplicationDirectory(QWidget *parent, const QString &title,
   dialog.setLabelText(QFileDialog::FileType, QStringLiteral("类型："));
   dialog.setLabelText(QFileDialog::Accept, QStringLiteral("选择"));
   dialog.setLabelText(QFileDialog::Reject, QStringLiteral("取消"));
+  enableEditableLookInPath(&dialog, false);
   if (dialog.exec() != QDialog::Accepted) {
     return {};
   }
@@ -274,6 +326,7 @@ QString chooseApplicationOpenFile(QWidget *parent, const QString &title,
   dialog.setLabelText(QFileDialog::FileType, QStringLiteral("文件类型："));
   dialog.setLabelText(QFileDialog::Accept, QStringLiteral("打开"));
   dialog.setLabelText(QFileDialog::Reject, QStringLiteral("取消"));
+  enableEditableLookInPath(&dialog, true);
   if (dialog.exec() != QDialog::Accepted) {
     return {};
   }

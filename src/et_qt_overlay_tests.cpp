@@ -636,6 +636,17 @@ void testAutomaticHardwareKitSelection() {
   const etcap::CameraDeviceInfo liteEye1Upper{"", "same", 0x0C45, 0x6366, 1, 7, "LITE-EYE-1"};
   require(detect({liteScene, liteEye1, liteEye1Upper}) == HardwareKit::Unknown,
           "case-variant DirectShow device path must be treated as duplicate, not a second Lite eye");
+
+  // Alternate Pro V1 scene batch capability matching & built-in laptop webcam exclusion:
+  etcap::CameraDeviceInfo altBatchScene{"HD 1080P Webcam Module B", "", 0x1A2B, 0x3C4D, 1, 10, "alt-scene-path"};
+  altBatchScene.mjpgProfiles.push_back(etcap::CameraStreamProfile{1920, 1080, 30, 30, false});
+  etcap::CameraDeviceInfo laptopCam{"Integrated Camera", "", 0x174F, 0x246A, 1, 11, "laptop-cam-path"};
+  laptopCam.mjpgProfiles.push_back(etcap::CameraStreamProfile{1920, 1080, 30, 30, false});
+  require(detect({v1Eye, laptopCam}) == HardwareKit::Unknown,
+          "built-in laptop webcam must not be mistaken for Pro V1 scene camera");
+  require(detect({v1Eye, laptopCam, altBatchScene}) == HardwareKit::ProV1,
+          "external MJPG 1080p scene camera from another batch must match Pro V1 by capability");
+
   CameraSpec dshowSpec;
   dshowSpec.dshowDevicePath = "@device:pnp:LITE-EYE-1";
   require(etcap::cameraDeviceMatchesSpec(liteEye1, dshowSpec),

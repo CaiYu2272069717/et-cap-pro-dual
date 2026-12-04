@@ -8,6 +8,7 @@
 #include <dvdmedia.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <cmath>
@@ -130,11 +131,11 @@ struct DeleteMediaType {
   void operator()(AM_MEDIA_TYPE *mt) const { if (mt) { freeMediaType(*mt); CoTaskMemFree(mt); } }
 };
 
-REFERENCE_TIME matchingInterval(const AM_MEDIA_TYPE &mt, const CameraBackendConfig &cfg) {
+REFERENCE_TIME matchingInterval(const AM_MEDIA_TYPE &mt, int targetWidth, int targetHeight) {
   if (mt.majortype != MEDIATYPE_Video || mt.subtype != MEDIASUBTYPE_MJPG || !mt.pbFormat) return -1;
   auto interval = [&](const auto *info) -> REFERENCE_TIME {
-    return info->bmiHeader.biWidth == cfg.width &&
-           (info->bmiHeader.biHeight == cfg.height || info->bmiHeader.biHeight == -cfg.height)
+    return info->bmiHeader.biWidth == targetWidth &&
+           (info->bmiHeader.biHeight == targetHeight || info->bmiHeader.biHeight == -targetHeight)
         ? info->AvgTimePerFrame : -1;
   };
   if (mt.formattype == FORMAT_VideoInfo && mt.cbFormat >= sizeof(VIDEOINFOHEADER))
@@ -144,25 +145,123 @@ REFERENCE_TIME matchingInterval(const AM_MEDIA_TYPE &mt, const CameraBackendConf
   return -1;
 }
 
-void setCaptureFormat(IAMStreamConfig *config, const CameraBackendConfig &cfg) {
+bool extractMjpgMode(const AM_MEDIA_TYPE &mt, NativeDirectShowMode *outMode) {
+  if (!outMode || mt.majortype != MEDIATYPE_Video || mt.subtype != MEDIASUBTYPE_MJPG || !mt.pbFormat) {
+    return false;
+  }
+  int w = 0, h = 0;
+  REFERENCE_TIME interval = 0;
+  if (mt.formattype == FORMAT_VideoInfo && mt.cbFormat >= sizeof(VIDEOINFOHEADER)) {
+    const auto *v = reinterpret_cast<const VIDEOINFOHEADER *>(mt.pbFormat);
+    w = v->bmiHeader.biWidth;
+    h = std::abs(v->bmiHeader.biHeight);
+    interval = v->AvgTimePerFrame;
+  } else if (mt.formattype == FORMAT_VideoInfo2 && mt.cbFormat >= sizeof(VIDEOINFOHEADER2)) {
+    const auto *v = reinterpret_cast<const VIDEOINFOHEADER2 *>(mt.pbFormat);
+    w = v->bmiHeader.biWidth;
+    h = std::abs(v->bmiHeader.biHeight);
+    interval = v->AvgTimePerFrame;
+  } else {
+    return false;
+  }
+  if (w <= 0 || h <= 0) return false;
+  const int fps = interval > 0 ? static_cast<int>(std::lround(1e7 / static_cast<double>(interval))) : 30;
+  outMode->width = w;
+  outMode->height = h;
+  outMode->fps = std::max(1, fps);
+  return true;
+}
+
+void probeDeviceMjpgModes(IMoniker *moniker, std::vector<NativeDirectShowMode> *modes) {
+  if (!moniker || !modes) return;
+  try {
+    ComPtr<IBaseFilter> src;
+    if (FAILED(moniker->BindToObject(nullptr, nullptr, IID_PPV_ARGS(&src))) || !src) return;
+    ComPtr<ICaptureGraphBuilder2> builder;
+    if (FAILED(CoCreateInstance(CLSID_CaptureGraphBuilder2, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&builder))) || !builder) return;
+    ComPtr<IAMStreamConfig> config;
+    if (FAILED(builder->FindInterface(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, src.Get(),
+                                      IID_PPV_ARGS(&config))) || !config) return;
+    int count = 0, size = 0;
+    if (FAILED(config->GetNumberOfCapabilities(&count, &size)) || count <= 0 || size <= 0) return;
+    std::vector<BYTE> caps(static_cast<size_t>(size));
+    for (int i = 0; i < count; ++i) {
+      AM_MEDIA_TYPE *raw = nullptr;
+      const HRESULT hr = config->GetStreamCaps(i, &raw, caps.data());
+      std::unique_ptr<AM_MEDIA_TYPE, DeleteMediaType> mt(raw);
+      if (hr != S_OK || !mt) continue;
+      NativeDirectShowMode mode;
+      if (!extractMjpgMode(*mt, &mode)) continue;
+      const bool dup = std::any_of(modes->begin(), modes->end(), [&](const NativeDirectShowMode &m) {
+        return m.width == mode.width && m.height == mode.height && m.fps == mode.fps;
+      });
+      if (!dup) modes->push_back(mode);
+    }
+    std::sort(modes->begin(), modes->end(), [](const NativeDirectShowMode &a, const NativeDirectShowMode &b) {
+      const int areaA = a.width * a.height;
+      const int areaB = b.width * b.height;
+      if (areaA != areaB) return areaA > areaB;
+      return a.fps > b.fps;
+    });
+  } catch (...) {
+    // A busy or third-party virtual camera must never break enumeration of other devices.
+  }
+}
+
+void setCaptureFormat(IAMStreamConfig *config, const CameraBackendConfig &cfg,
+                      int *negotiatedWidth, int *negotiatedHeight) {
   int count = 0, size = 0;
   check(config->GetNumberOfCapabilities(&count, &size), "GetNumberOfCapabilities");
   if (size <= 0 || cfg.descriptorFps <= 0) throw std::runtime_error("Invalid capture capabilities/profile");
-  std::vector<BYTE> caps(size);
-  std::unique_ptr<AM_MEDIA_TYPE, DeleteMediaType> best;
-  double distance = std::numeric_limits<double>::infinity();
+  std::vector<BYTE> caps(static_cast<size_t>(size));
+  std::unique_ptr<AM_MEDIA_TYPE, DeleteMediaType> exactBest;
+  double exactDistance = std::numeric_limits<double>::infinity();
+  NativeDirectShowMode exactMode{};
+
+  // Graceful fallback candidate for Scene cameras when a different batch does not expose exact 1920x1080@30.
+  std::unique_ptr<AM_MEDIA_TYPE, DeleteMediaType> fallbackBest;
+  double fallbackScore = -1.0;
+  NativeDirectShowMode fallbackMode{};
+  const bool allowResolutionFallback = (cfg.label == "Scene" || cfg.width >= 1280);
+
   for (int i = 0; i < count; ++i) {
     AM_MEDIA_TYPE *raw = nullptr;
     const HRESULT hr = config->GetStreamCaps(i, &raw, caps.data());
     std::unique_ptr<AM_MEDIA_TYPE, DeleteMediaType> mt(raw);
     if (hr != S_OK || !mt) continue;
-    const auto interval = matchingInterval(*mt, cfg);
-    if (interval <= 0) continue;
-    const double delta = std::abs(static_cast<double>(interval) - 1e7 / cfg.descriptorFps);
-    if (delta < distance) { best = std::move(mt); distance = delta; }
+    NativeDirectShowMode mode;
+    if (!extractMjpgMode(*mt, &mode)) continue;
+    const auto interval = matchingInterval(*mt, cfg.width, cfg.height);
+    if (interval > 0) {
+      const double delta = std::abs(static_cast<double>(interval) - 1e7 / cfg.descriptorFps);
+      if (delta < exactDistance) {
+        exactBest = std::move(mt);
+        exactDistance = delta;
+        exactMode = mode;
+      }
+      continue;
+    }
+    if (allowResolutionFallback && mode.width >= 640 && mode.height >= 480) {
+      // Prefer resolution closest to requested (1080p > 720p > others) and FPS closest to 30.
+      const double area = static_cast<double>(mode.width) * static_cast<double>(mode.height);
+      const double targetArea = static_cast<double>(cfg.width) * static_cast<double>(cfg.height);
+      const double resPenalty = std::abs(area - targetArea) / std::max(1.0, targetArea);
+      const double fpsPenalty = std::abs(static_cast<double>(mode.fps - cfg.descriptorFps)) / 60.0;
+      const double score = 1000.0 - resPenalty * 500.0 - fpsPenalty * 40.0;
+      if (score > fallbackScore) {
+        fallbackBest = std::move(mt);
+        fallbackScore = score;
+        fallbackMode = mode;
+      }
+    }
   }
-  if (!best) throw std::runtime_error("No matching MJPG capture mode: " + cfg.label);
-  check(config->SetFormat(best.get()), "IAMStreamConfig::SetFormat(MJPG)");
+  AM_MEDIA_TYPE *chosen = exactBest ? exactBest.get() : fallbackBest.get();
+  const NativeDirectShowMode chosenMode = exactBest ? exactMode : fallbackMode;
+  if (!chosen) throw std::runtime_error("No matching MJPG capture mode: " + cfg.label);
+  check(config->SetFormat(chosen), "IAMStreamConfig::SetFormat(MJPG)");
+  if (negotiatedWidth) *negotiatedWidth = chosenMode.width;
+  if (negotiatedHeight) *negotiatedHeight = chosenMode.height;
 }
 
 class Callback final : public ISampleGrabberCB {
@@ -227,7 +326,10 @@ std::vector<NativeDirectShowDevice> enumerateNativeDirectShowDevices() {
     std::thread worker([&devices, &failure] {
       try {
         Apartment apartment;
-        visitDevices([&](IMoniker *, const auto &d) { devices.push_back(d); });
+        visitDevices([&](IMoniker *moniker, NativeDirectShowDevice d) {
+          probeDeviceMjpgModes(moniker, &d.mjpgModes);
+          devices.push_back(std::move(d));
+        });
       } catch (const std::exception &e) {
         failure = e.what();
       } catch (...) {
@@ -278,7 +380,12 @@ bool NativeDirectShowBackend::start(const CameraBackendConfig &cfg, FrameCallbac
     check(s->graph->AddFilter(src.Get(), L"Camera"), "AddFilter(camera)");
     ComPtr<IAMStreamConfig> config;
     check(builder->FindInterface(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, src.Get(), IID_PPV_ARGS(&config)), "FindInterface(IAMStreamConfig)");
-    setCaptureFormat(config.Get(), cfg); // Must precede RenderStream; no YUY2 fallback.
+    int negotiatedWidth = cfg.width;
+    int negotiatedHeight = cfg.height;
+    setCaptureFormat(config.Get(), cfg, &negotiatedWidth, &negotiatedHeight); // Must precede RenderStream; no YUY2 fallback.
+    CameraBackendConfig effectiveCfg = cfg;
+    effectiveCfg.width = negotiatedWidth;
+    effectiveCfg.height = negotiatedHeight;
     check(CoCreateInstance(CLSID_SampleGrabber, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&grab)), "SampleGrabber");
     check(CoCreateInstance(CLSID_NullRenderer, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&sink)), "NullRenderer");
     check(s->graph->AddFilter(grab.Get(), L"MJPG grabber"), "AddFilter(grabber)");
@@ -290,7 +397,7 @@ bool NativeDirectShowBackend::start(const CameraBackendConfig &cfg, FrameCallbac
     check(s->grabber->SetMediaType(&requested), "SetMediaType(MJPG)");
     check(s->grabber->SetBufferSamples(FALSE), "SetBufferSamples");
     check(s->grabber->SetOneShot(FALSE), "SetOneShot");
-    s->callback.Attach(new Callback(cfg, std::move(onFrame)));
+    s->callback.Attach(new Callback(effectiveCfg, std::move(onFrame)));
     check(s->grabber->SetCallback(s->callback.Get(), 1), "SetCallback(BufferCB)");
     ComPtr<IPin> srcOut, grabIn, grabOut, sinkIn;
     check(builder->FindPin(src.Get(), PINDIR_OUTPUT, &PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, TRUE, 0, &srcOut),
@@ -305,7 +412,7 @@ bool NativeDirectShowBackend::start(const CameraBackendConfig &cfg, FrameCallbac
     check(s->graph->ConnectDirect(grabOut.Get(), sinkIn.Get(), nullptr), "ConnectDirect(Grabber->NullRenderer)");
     AM_MEDIA_TYPE connected{};
     const HRESULT connectedHr = s->grabber->GetConnectedMediaType(&connected);
-    const bool mjpg = matchingInterval(connected, cfg) >= 0;
+    const bool mjpg = matchingInterval(connected, negotiatedWidth, negotiatedHeight) >= 0;
     freeMediaType(connected);
     check(connectedHr, "GetConnectedMediaType");
     if (!mjpg) throw std::runtime_error("Graph negotiated a non-matching capture mode");

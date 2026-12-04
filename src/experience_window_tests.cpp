@@ -1204,7 +1204,7 @@ int main(int argc, char **argv) {
     return 295;
   }
   if (window.calibrationCollectionStatusForTest() !=
-      QStringLiteral("校准点 1/9：请稳定注视圆点（已采集 0/5）")) {
+      QStringLiteral("校准点 1/16：请稳定注视圆点（已采集 0/5）")) {
     return 85;
   }
   const auto readCalibrationGateLog = [&calibrationGateLogPath]() {
@@ -1226,7 +1226,7 @@ int main(int argc, char **argv) {
   const QString initialGateLog = readCalibrationGateLog();
   if (initialGateLog.isEmpty() || initialGateLog.contains(QStringLiteral("stale")) ||
       !initialGateLog.contains(QStringLiteral("session_start=")) ||
-      !initialGateLog.contains(QStringLiteral("point=1/9")) ||
+      !initialGateLog.contains(QStringLiteral("point=1/16")) ||
       !initialGateLog.contains(QStringLiteral("block_reason=左右近眼 ROI 均未稳定")) ||
       !initialGateLog.contains(QStringLiteral("target_valid=no target_current=no")) ||
       !initialGateLog.contains(QStringLiteral("left_roi_stable=no")) ||
@@ -1250,7 +1250,7 @@ int main(int argc, char **argv) {
   window.updateCalibrationGateStatusForTest(2, 0, QStringLiteral("测试状态变化"));
   const QString changedGateLog = readCalibrationGateLog();
   if (diagnosticLineCount(changedGateLog) != initialDiagnosticLines + 1 ||
-      !changedGateLog.contains(QStringLiteral("point=2/9")) ||
+      !changedGateLog.contains(QStringLiteral("point=2/16")) ||
       !changedGateLog.contains(QStringLiteral("detail=测试状态变化"))) {
     return 88;
   }
@@ -1549,7 +1549,7 @@ int main(int argc, char **argv) {
     return 29;
   }
   if (!window.deviceActionVisibleForTest() || window.infoModelSelectionVisibleForTest() ||
-      window.infoPanelTopForTest() != 600 || window.infoPanelHeightForTest() != 90) {
+      window.infoPanelTopForTest() != 534 || window.infoPanelHeightForTest() != 156) {
     return 36;
   }
   if (window.softwareVersionForTest() !=
@@ -1580,12 +1580,12 @@ int main(int argc, char **argv) {
   if (!window.devicePanelOpenForTest()) {
     return 37;
   }
-  if (window.devicePanelHeightForTest() != 255 ||
+  if (window.devicePanelHeightForTest() != 214 ||
       window.devicePanelTitleForTest() != QStringLiteral("相机设置") ||
       window.sceneStatusTextVisibleForTest()) {
     return 235;
   }
-  if (window.devicePanelSeparatorCountForTest() != 4 ||
+  if (window.devicePanelSeparatorCountForTest() != 3 ||
       std::abs(window.devicePanelSeparatorWidthForTest() - 1.0) > 1e-9) {
     return 285;
   }
@@ -1610,12 +1610,7 @@ int main(int argc, char **argv) {
   if (!saveGalleryScreenshot(QStringLiteral("12_camera_settings.png"))) {
     return 300;
   }
-  const bool eyeChannelsSwappedBeforeRefresh = window.eyeChannelsSwappedForTest();
-  window.clickAcquisitionAtForTest(QPointF(900, 193 + 218 + 20));
-  if (window.eyeChannelsSwappedForTest() != eyeChannelsSwappedBeforeRefresh) {
-    return 237;
-  }
-  window.clickAcquisitionAtForTest(QPointF(900, 193 + 130 + 19));
+  window.clickAcquisitionAtForTest(QPointF(900, 193 + 52 + 19));
   if (!window.binocularModeForTest() || !window.rightEyeCameraEnabledForTest()) {
     return 38;
   }
@@ -1680,8 +1675,8 @@ int main(int argc, char **argv) {
       window.saveLocationAddressRectForTest().left() != 819.0) {
     return 274;
   }
-  const QColor formerSaveLocationFramePixel = sampledColor(1000, 412);
-  const QColor adjacentSaveLocationPixel = sampledColor(1000, 411);
+  const QColor formerSaveLocationFramePixel = sampledColor(1000, 451);
+  const QColor adjacentSaveLocationPixel = sampledColor(1000, 450);
   const int saveLocationFrameDelta =
       std::abs(formerSaveLocationFramePixel.red() -
                adjacentSaveLocationPixel.red()) +
@@ -1700,7 +1695,7 @@ int main(int argc, char **argv) {
   if (!saveGalleryScreenshot(QStringLiteral("13_display_settings.png"))) {
     return 301;
   }
-  window.moveAcquisitionPointerForTest(QPointF(900, 435));
+  window.moveAcquisitionPointerForTest(QPointF(900, 474));
   app.processEvents();
   if (!window.saveLocationHoveredForTest() ||
       !window.interactiveCursorIsPointingForTest() ||
@@ -1720,7 +1715,7 @@ int main(int argc, char **argv) {
   }
   window.openSettingsForTest();
   processFor(420);
-  window.moveAcquisitionPointerForTest(QPointF(900, 435));
+  window.moveAcquisitionPointerForTest(QPointF(900, 474));
   app.processEvents();
   if (!window.saveLocationHoveredForTest() ||
       !window.interactiveCursorIsPointingForTest()) {
@@ -1769,14 +1764,18 @@ int main(int argc, char **argv) {
     return 17;
   }
   window.clickAcquisitionAtForTest(QPointF(900, 135 + 53 + 3 * 39 + 19));
-  if (window.displaySettingForTest(3)) {
+  if (!window.displaySettingForTest(3)) {
     return 95;
   }
-  window.dragAcquisitionPointerForTest(QPointF(819, 393), QPointF(819, 393));
+  window.clickAcquisitionAtForTest(QPointF(900, 135 + 53 + 3 * 39 + 19));
+  if (window.displaySettingForTest(3)) {
+    return 96;
+  }
+  window.dragAcquisitionPointerForTest(QPointF(819, 432), QPointF(819, 432));
   if (window.overlayOpacityForTest() != 10) {
     return 19;
   }
-  window.dragAcquisitionPointerForTest(QPointF(819, 393), QPointF(939, 393));
+  window.dragAcquisitionPointerForTest(QPointF(819, 432), QPointF(939, 432));
   if (window.overlayOpacityForTest() != 55) {
     return 20;
   }

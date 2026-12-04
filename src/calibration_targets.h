@@ -24,6 +24,7 @@ struct CalibrationTarget {
 constexpr double kCalibrationEyeSceneMaxDeltaSeconds = 0.100;
 constexpr double kCalibrationBinocularPairMaxAgeSeconds = 0.500;
 constexpr double kCalibrationBinocularPairLatestEyeMaxDeltaSeconds = 0.100;
+inline constexpr double kCalibrationOuterEdgeGap = 0.02;
 inline constexpr double kCalibrationMarkerBaseRadiusScreenScale = 0.024;
 inline constexpr double kCalibrationMarkerOuterRadiusScale = 1.60;
 inline constexpr double kCalibrationMarkerCutoutRadiusScale = 0.98;
@@ -80,14 +81,17 @@ struct CalibrationPointGateDecision {
 [[nodiscard]] CalibrationPointGateDecision
 evaluateCalibrationPointGate(const CalibrationPointGateInput &input);
 
-[[nodiscard]] int calibrationPointSampleCount(const std::array<int, 9> &savedSamples,
-                                               int pointIndex);
+[[nodiscard]] int calibrationPointSampleCount(
+    const std::array<int, kCalibrationPointCount> &savedSamples,
+    int pointIndex);
 void runCalibrationPointTransition(const std::function<void()> &resetTracking,
                                    const std::function<void()> &showNextPoint);
 
 class CalibrationGrid {
 public:
   [[nodiscard]] static const std::array<QPointF, 9> &screenNinePoints();
+  [[nodiscard]] static std::array<QPointF, 16> screenSixteenPoints(
+      const QSize &screenSize = QSize(1920, 1080));
 };
 
 [[nodiscard]] CalibrationTarget detectScreenTarget(const QImage &sceneImage);
