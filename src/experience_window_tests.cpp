@@ -1508,8 +1508,21 @@ int main(int argc, char **argv) {
     return 29;
   }
   if (!window.deviceActionVisibleForTest() || window.infoModelSelectionVisibleForTest() ||
-      window.infoPanelTopForTest() != 534 || window.infoPanelHeightForTest() != 156) {
+      window.infoPanelTopForTest() != 480 || window.infoPanelHeightForTest() != 210) {
     return 36;
+  }
+  const QRectF infoFeedbackRect = window.infoFeedbackButtonRectForTest();
+  if (infoFeedbackRect.top() < window.infoPanelTopForTest() ||
+      infoFeedbackRect.bottom() > window.infoPanelTopForTest() + window.infoPanelHeightForTest()) {
+    return 316;
+  }
+  {
+    QTemporaryDir feedbackDir;
+    const QString testBundleZip = feedbackDir.filePath(QStringLiteral("ui_feedback_test.zip"));
+    const etcap::FeedbackBundleResult bundle = window.exportDiagnosticFeedbackToPath(testBundleZip);
+    if (!bundle.ok || !QFileInfo::exists(testBundleZip)) {
+      return 317;
+    }
   }
   if (window.softwareVersionForTest() !=
       QStringLiteral("XDCLAB Eye Tracking Pro V1 特供版")) {
@@ -1842,6 +1855,39 @@ int main(int argc, char **argv) {
         !htmlBytes.contains("1.57") ||
         !htmlBytes.contains("50.0%")) {
       return 323;
+    }
+  }
+  {
+    ExperienceWindow liveErrorWindow(false, nullptr, settingsFile, {},
+                                     functionalTestTime, licenseGuard);
+    liveErrorWindow.setCameraDevicesForTest({});
+    liveErrorWindow.setChannelSnapshotErrorForTest(
+        0, QStringLiteral("Scene first-frame self-check timeout; re-enumerating..."));
+    liveErrorWindow.setChannelSnapshotErrorForTest(
+        1, QStringLiteral("BindToObject (HRESULT 0x8007001f)"));
+    if (liveErrorWindow.cameraRowErrorTextForTest(0) != QStringLiteral("首帧超时，正在重连")) {
+      return 324;
+    }
+    if (liveErrorWindow.cameraRowErrorTextForTest(1) != QStringLiteral("被其他程序占用或无权限")) {
+      return 325;
+    }
+    const QString errBanner = liveErrorWindow.statusNotificationTextForTest();
+    if (!errBanner.contains(QStringLiteral("首帧超时")) ||
+        !errBanner.contains(QStringLiteral("被其他程序占用或无权限"))) {
+      return 326;
+    }
+    const QString diag = liveErrorWindow.diagnosticsTextForTest();
+    if (!diag.contains(QStringLiteral("World Camera: 首帧超时，正在重连")) ||
+        !diag.contains(QStringLiteral("Right Eye: 被其他程序占用或无权限"))) {
+      return 327;
+    }
+    if (!liveErrorWindow.bannerFeedbackButtonVisibleForTest()) {
+      return 328;
+    }
+    const QString summary = liveErrorWindow.liveRuntimeSummary();
+    if (!summary.contains(QStringLiteral("scene_err=")) ||
+        !summary.contains(QStringLiteral("eye_err="))) {
+      return 329;
     }
   }
   return 0;

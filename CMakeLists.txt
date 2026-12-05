@@ -308,6 +308,7 @@ if(Qt6_FOUND AND OpenCV_FOUND)
   endif()
 
   set(ETCAP_COMMON_APP_SOURCES
+    src/app_logger.cpp
     src/dialog_theme.cpp
     src/near_eye_preview_processor.cpp
     src/eye_frame_transform.cpp
@@ -355,7 +356,7 @@ if(Qt6_FOUND AND OpenCV_FOUND)
     ${OpenCV_LIBS}
   )
   if(WIN32)
-    target_link_libraries(et_cap_qt PRIVATE strmiids ole32 oleaut32 dwmapi setupapi shell32)
+    target_link_libraries(et_cap_qt PRIVATE strmiids ole32 oleaut32 dwmapi setupapi shell32 dxgi)
   endif()
   if(OpenCV_INCLUDE_DIRS)
     target_include_directories(et_cap_qt PRIVATE ${OpenCV_INCLUDE_DIRS})
@@ -489,6 +490,20 @@ if(Qt6_FOUND AND OpenCV_FOUND)
     endif()
     add_test(NAME application_license_tests COMMAND application_license_tests)
 
+    add_executable(app_logger_tests
+      src/app_logger_tests.cpp
+      src/app_logger.cpp
+      src/xdc_container.cpp
+    )
+    target_link_libraries(app_logger_tests PRIVATE Qt6::Core Qt6::Gui)
+    if(WIN32)
+      target_link_libraries(app_logger_tests PRIVATE dxgi)
+    endif()
+    if(MSVC)
+      target_compile_options(app_logger_tests PRIVATE /W4 /permissive- /utf-8)
+    endif()
+    add_test(NAME app_logger_tests COMMAND app_logger_tests)
+
     add_executable(eye_channel_auto_assignment_tests src/eye_channel_auto_assignment_tests.cpp)
     target_compile_definitions(eye_channel_auto_assignment_tests PRIVATE ETCAP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(eye_channel_auto_assignment_tests PRIVATE eye_channel_auto_assignment)
@@ -609,7 +624,7 @@ if(Qt6_FOUND AND OpenCV_FOUND)
       ${OpenCV_LIBS}
     )
     if(WIN32)
-      target_link_libraries(et_capture_ui_smoke PRIVATE strmiids ole32 oleaut32 dwmapi setupapi shell32)
+      target_link_libraries(et_capture_ui_smoke PRIVATE strmiids ole32 oleaut32 dwmapi setupapi shell32 dxgi)
     endif()
     if(OpenCV_INCLUDE_DIRS)
       target_include_directories(et_capture_ui_smoke PRIVATE ${OpenCV_INCLUDE_DIRS})

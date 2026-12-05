@@ -1,5 +1,6 @@
 #include "experience_window.h"
 
+#include "app_logger.h"
 #include "application_license.h"
 #include "async_recorder.hpp"
 #include "calibration_preparation_dialog.h"
@@ -10,6 +11,7 @@
 #include "camera_capture.h"
 #include "camera_driver_manager.h"
 #include "camera_driver_policy.h"
+#include "camera_error_policy.h"
 #include "camera_selection_policy.h"
 #include "camera_operation_gate.h"
 #include "dialog_theme.h"
@@ -39,9 +41,12 @@
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
 #include <QtCore/QHash>
+#include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
+#include <QtCore/QLoggingCategory>
 #include <QtCore/QPointer>
+#include <QtCore/QProcess>
 #include <QtCore/QSet>
 #include <QtCore/QStandardPaths>
 #include <QtCore/QSettings>
@@ -177,6 +182,8 @@ bool periodicDriverScanAllowed(
 
 namespace {
 
+Q_LOGGING_CATEGORY(kAppLog, "app")
+
 constexpr qreal kCanvasWidth = 1152.0;
 constexpr qreal kCanvasHeight = 700.0;
 constexpr qreal kControlButtonCenterInset = 37.0;
@@ -185,6 +192,7 @@ constexpr int kDriverDeviceScanIntervalMs = 2000;
 constexpr int kDriverGuidanceRefreshDelayMs = 1200;
 constexpr int kPanelFadeDurationMs = 180;
 constexpr int kTransientNotificationDurationMs = 5000;
+constexpr int kStickyActionFeedbackDurationMs = 6000;
 constexpr int kApplicationLicensePollIntervalMs = 1000;
 constexpr int kEyePreviewScaleMinPercent = 60;
 constexpr int kEyePreviewScaleMaxPercent = 150;
@@ -576,6 +584,14 @@ QRectF notificationBarRect(bool interactive) {
   return QRectF(358, 592, 436, 40);
 }
 
+QRectF bannerFeedbackButtonRect() {
+  return QRectF(802, 598, 76, 28);
+}
+
+QRectF infoFeedbackButtonRect(int panelTop) {
+  return QRectF(819, panelTop + 162, 240, 32);
+}
+
 QRectF diagnosticsRect() {
   return QRectF(16, 592, 334, 96);
 }
@@ -691,7 +707,7 @@ int panelTop(Panel panel) {
   switch (panel) {
   case Panel::Settings: return 135;
   case Panel::Device: return 193;
-  case Panel::Info: return 534;
+  case Panel::Info: return 480;
   default: return 0;
   }
 }
@@ -700,7 +716,7 @@ int panelHeight(Panel panel) {
   switch (panel) {
   case Panel::Settings: return 373;
   case Panel::Device: return 214;
-  case Panel::Info: return 156;
+  case Panel::Info: return 210;
   default: return 0;
   }
 }
@@ -1567,6 +1583,306 @@ public:
     return liveRuntimeSummary();
   }
 
+  [[nodiscard]] etcap::FeedbackBundleRequest buildFeedbackBundleRequest(
+      const QString &outputZipPath) const {
+    etcap::FeedbackBundleRequest req;
+    req.outputZipPath = outputZipPath;
+    req.recordingOutputRoot = outputRoot_;
+    req.runtimeSummary = liveRuntimeSummary();
+    req.activeKitName =
+        QString::fromLatin1(etcap::hardwareKitDisplayName(activeHardwareKit_));
+
+    QJsonObject state;
+    QJsonArray camerasJson;
+    for (const auto &dev : cameraDevices_) {
+      QJsonObject c;
+      c.insert(QStringLiteral("vid_pid"),
+               QStringLiteral("%1:%2")
+                   .arg(dev.vid, 4, 16, QLatin1Char('0'))
+                   .arg(dev.pid, 4, 16, QLatin1Char('0'))
+                   .toUpper());
+      c.insert(QStringLiteral("product"), QString::fromStdString(dev.product));
+      c.insert(QStringLiteral("device_path"), QString::fromStdString(dev.dshowDevicePath));
+      c.insert(QStringLiteral("hardware_kit"),
+               QString::fromLatin1(etcap::hardwareKitName(dev.hardwareKit)));
+      c.insert(QStringLiteral("backend"),
+               QString::fromLatin1(etcap::captureBackendName(dev.backend)));
+      if (!dev.probeError.empty()) {
+        c.insert(QStringLiteral("probe_error"), QString::fromStdString(dev.probeError));
+      }
+      c.insert(QStringLiteral("probe_elapsed_ms"), dev.probeElapsedMs);
+      QJsonArray profilesJson;
+      for (const auto &p : dev.mjpgProfiles) {
+        profilesJson.append(QStringLiteral("%1x%2@%3(actual:%4)")
+                                .arg(p.width)
+                                .arg(p.height)
+                                .arg(p.descriptorFps)
+                                .arg(p.actualFps));
+      }
+      c.insert(QStringLiteral("mjpg_profiles"), profilesJson);
+      camerasJson.append(c);
+    }
+    state.insert(QStringLiteral("detected_cameras"), camerasJson);
+
+    const auto channelToJson = [](const CameraCapture &cap, const Snapshot &snap) {
+      QJsonObject ch;
+      const CameraSpec &spec = cap.spec();
+      ch.insert(QStringLiteral("label"), QString::fromStdString(spec.label));
+      ch.insert(QStringLiteral("enabled"), cap.enabled());
+      ch.insert(QStringLiteral("running"), cap.isRunning());
+      ch.insert(QStringLiteral("vid_pid"),
+                QStringLiteral("%1:%2")
+                    .arg(spec.vid, 4, 16, QLatin1Char('0'))
+                    .arg(spec.pid, 4, 16, QLatin1Char('0'))
+                    .toUpper());
+      ch.insert(QStringLiteral("requested_mode"),
+                QStringLiteral("%1x%2@%3(actual:%4)")
+                    .arg(spec.width)
+                    .arg(spec.height)
+                    .arg(spec.descriptorFps)
+                    .arg(spec.actualFps));
+      ch.insert(QStringLiteral("pinned_path"), QString::fromStdString(spec.dshowDevicePath));
+      ch.insert(QStringLiteral("has_frame"), snap.hasFrame);
+      ch.insert(QStringLiteral("fps"), snap.fps);
+      ch.insert(QStringLiteral("raw_error"), QString::fromStdString(snap.error));
+      const auto summary = etcap::summarizeCameraError(snap.error);
+      ch.insert(QStringLiteral("summarized_error"), summary.shortText);
+      return ch;
+    };
+    QJsonObject channelsJson;
+    channelsJson.insert(QStringLiteral("scene"), channelToJson(scene_, sceneSnapshot_));
+    channelsJson.insert(QStringLiteral("primary_eye"), channelToJson(eye_, eyeSnapshot_));
+    channelsJson.insert(QStringLiteral("right_eye"), channelToJson(rightEye_, rightEyeSnapshot_));
+    state.insert(QStringLiteral("channels"), channelsJson);
+
+    QJsonObject nearEyeJson;
+    nearEyeJson.insert(QStringLiteral("running"), nearEyeProcessorRunning_);
+    nearEyeJson.insert(QStringLiteral("backend"), nearEyeProcessor_.backendName());
+    nearEyeJson.insert(QStringLiteral("error"), nearEyeProcessorError_);
+    nearEyeJson.insert(QStringLiteral("right_running"), rightNearEyeProcessorRunning_);
+    nearEyeJson.insert(QStringLiteral("right_backend"), rightNearEyeProcessor_.backendName());
+    nearEyeJson.insert(QStringLiteral("right_error"), rightNearEyeProcessorError_);
+    state.insert(QStringLiteral("near_eye_processor"), nearEyeJson);
+
+    state.insert(QStringLiteral("banner"), banner_);
+    state.insert(QStringLiteral("discovery_feedback"), discoveryFeedback_);
+    state.insert(QStringLiteral("action_feedback"), actionFeedback_);
+    state.insert(QStringLiteral("binocular_mode"), binocularMode_);
+
+    if (!lastRecordingQualityStats_.empty()) {
+      QJsonArray statsJson;
+      for (const auto &s : lastRecordingQualityStats_) {
+        QJsonObject item;
+        item.insert(QStringLiteral("channel"), QString::fromStdString(s.channel));
+        item.insert(QStringLiteral("backend"), QString::fromStdString(s.backend));
+        item.insert(QStringLiteral("grade"), QString::fromStdString(s.grade));
+        item.insert(QStringLiteral("frames"), static_cast<qint64>(s.frames));
+        item.insert(QStringLiteral("queue_overflow_drops"), static_cast<qint64>(s.queue_overflow_drops));
+        item.insert(QStringLiteral("long_stall_count"), static_cast<qint64>(s.long_stall_count));
+        item.insert(QStringLiteral("effective_fps"), s.effective_fps);
+        item.insert(QStringLiteral("expected_fps"), s.expected_fps);
+        item.insert(QStringLiteral("delivery_ratio"), s.delivery_ratio);
+        statsJson.append(item);
+      }
+      state.insert(QStringLiteral("last_recording_quality_stats"), statsJson);
+    }
+
+    req.extraRuntimeState = state;
+    return req;
+  }
+
+  [[nodiscard]] etcap::FeedbackBundleResult exportDiagnosticFeedbackToPath(
+      const QString &zipPath) {
+    return etcap::AppLogger::instance().createFeedbackBundle(
+        buildFeedbackBundleRequest(zipPath));
+  }
+
+  void exportDiagnosticFeedbackInteractive(bool fromCrashPrompt = false) {
+    qCInfo(kAppLog).noquote()
+        << QStringLiteral("User requested diagnostic feedback bundle (fromCrashPrompt=%1)")
+               .arg(fromCrashPrompt ? 1 : 0);
+    const etcap::FeedbackBundleResult result =
+        exportDiagnosticFeedbackToPath(QString());
+    if (!result.ok) {
+      setStickyActionFeedback(QStringLiteral("诊断包导出失败：%1").arg(result.error));
+      showTransientNotification(QStringLiteral("导出诊断包失败：%1").arg(result.error));
+      QMessageBox::warning(this, QStringLiteral("导出诊断包失败"),
+                           QStringLiteral("无法生成诊断压缩包：%1").arg(result.error));
+      return;
+    }
+
+    const QString nativePath = QDir::toNativeSeparators(result.zipPath);
+    setStickyActionFeedback(QStringLiteral("诊断包已导出：%1").arg(QFileInfo(nativePath).fileName()));
+    showTransientNotification(QStringLiteral("诊断包已导出：%1").arg(QFileInfo(nativePath).fileName()));
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("诊断包已生成"));
+    dialog.setModal(true);
+    dialog.setFixedWidth(520);
+    dialog.setStyleSheet(QStringLiteral(
+        "QDialog{background:#121214;color:#f2f2f3;font-family:'Noto Sans CJK SC','Microsoft YaHei UI';}"
+        "QLabel{color:#dcdce0;font-size:13px;background:transparent;}"
+        "QLabel#titleLbl{color:#ffffff;font-size:16px;font-weight:700;}"
+        "QLabel#pathLbl{color:#9ad6ff;font-size:12px;background:#1a1a1f;border:1px solid #303038;padding:8px 10px;}"
+        "QPushButton{background:#2a2a30;color:#f4f4f5;border:1px solid #4d4d55;padding:7px 16px;font-size:13px;}"
+        "QPushButton:hover{background:#383842;}"
+        "QPushButton#primaryBtn{background:#ee2631;border:none;font-weight:600;}"
+        "QPushButton#primaryBtn:hover{background:#ff3b45;}"));
+    auto *layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(22, 18, 22, 18);
+    layout->setSpacing(12);
+
+    auto *titleLbl = new QLabel(QStringLiteral("已生成问题反馈诊断包"), &dialog);
+    titleLbl->setObjectName(QStringLiteral("titleLbl"));
+    layout->addWidget(titleLbl);
+
+    auto *descLbl = new QLabel(
+        QStringLiteral("压缩包已包含本次与上次运行日志、系统与显卡信息、相机连接状态以及最近一次会话元数据（共 %1 个文件，不含大体积视频）。请将该压缩包发送给技术支持人员。")
+            .arg(result.includedFileCount),
+        &dialog);
+    descLbl->setWordWrap(true);
+    layout->addWidget(descLbl);
+
+    auto *pathLbl = new QLabel(nativePath, &dialog);
+    pathLbl->setObjectName(QStringLiteral("pathLbl"));
+    pathLbl->setWordWrap(true);
+    pathLbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    layout->addWidget(pathLbl);
+
+    auto *btnRow = new QHBoxLayout();
+    auto *openFolderBtn = new QPushButton(QStringLiteral("打开所在文件夹"), &dialog);
+    openFolderBtn->setObjectName(QStringLiteral("primaryBtn"));
+    auto *closeBtn = new QPushButton(QStringLiteral("确定"), &dialog);
+    btnRow->addStretch(1);
+    btnRow->addWidget(openFolderBtn);
+    btnRow->addWidget(closeBtn);
+    layout->addLayout(btnRow);
+
+    connect(openFolderBtn, &QPushButton::clicked, &dialog, [nativePath] {
+#ifdef Q_OS_WIN
+      QProcess::startDetached(QStringLiteral("explorer.exe"),
+                              {QStringLiteral("/select,%1").arg(nativePath)});
+#else
+      QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(nativePath).absolutePath()));
+#endif
+    });
+    connect(closeBtn, &QPushButton::clicked, &dialog, &QDialog::accept);
+    dialog.exec();
+  }
+
+  void promptPreviousCrashFeedback() {
+    const etcap::UncleanExitInfo crash = etcap::AppLogger::instance().previousUncleanExit();
+    if (!crash.detected) {
+      return;
+    }
+    qCInfo(kAppLog).noquote()
+        << QStringLiteral("Showing previous unclean-exit feedback prompt (prevPid=%1, exception=%2)")
+               .arg(crash.pid)
+               .arg(crash.exceptionCode.isEmpty() ? QStringLiteral("none") : crash.exceptionCode);
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("检测到上次异常退出"));
+    dialog.setModal(true);
+    dialog.setFixedWidth(500);
+    dialog.setStyleSheet(QStringLiteral(
+        "QDialog{background:#121214;color:#f2f2f3;font-family:'Noto Sans CJK SC','Microsoft YaHei UI';}"
+        "QLabel{color:#dcdce0;font-size:13px;background:transparent;}"
+        "QLabel#titleLbl{color:#ffffff;font-size:16px;font-weight:700;}"
+        "QLabel#metaLbl{color:#a8a8b2;font-size:12px;}"
+        "QPushButton{background:#2a2a30;color:#f4f4f5;border:1px solid #4d4d55;padding:7px 16px;font-size:13px;}"
+        "QPushButton:hover{background:#383842;}"
+        "QPushButton#primaryBtn{background:#ee2631;border:none;font-weight:600;}"
+        "QPushButton#primaryBtn:hover{background:#ff3b45;}"));
+
+    auto *layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(22, 18, 22, 18);
+    layout->setSpacing(12);
+
+    auto *titleLbl = new QLabel(QStringLiteral("上次运行未能正常结束"), &dialog);
+    titleLbl->setObjectName(QStringLiteral("titleLbl"));
+    layout->addWidget(titleLbl);
+
+    auto *descLbl = new QLabel(
+        QStringLiteral("检测到软件上一次发生崩溃或异常退出。是否立即一键打包诊断日志，方便我们定位并彻底修复问题？"),
+        &dialog);
+    descLbl->setWordWrap(true);
+    layout->addWidget(descLbl);
+
+    QStringList metaParts;
+    if (!crash.startedUtc.isEmpty()) {
+      metaParts.push_back(QStringLiteral("上次启动时间 (UTC)：%1").arg(crash.startedUtc));
+    }
+    if (!crash.exceptionCode.isEmpty()) {
+      metaParts.push_back(QStringLiteral("异常代码：%1").arg(crash.exceptionCode));
+    }
+    if (!metaParts.isEmpty()) {
+      auto *metaLbl = new QLabel(metaParts.join(QLatin1Char('\n')), &dialog);
+      metaLbl->setObjectName(QStringLiteral("metaLbl"));
+      metaLbl->setWordWrap(true);
+      layout->addWidget(metaLbl);
+    }
+
+    bool shouldExport = false;
+    auto *btnRow = new QHBoxLayout();
+    auto *dismissBtn = new QPushButton(QStringLiteral("暂不需要"), &dialog);
+    auto *exportBtn = new QPushButton(QStringLiteral("反馈问题（打包日志）"), &dialog);
+    exportBtn->setObjectName(QStringLiteral("primaryBtn"));
+    exportBtn->setDefault(true);
+    btnRow->addStretch(1);
+    btnRow->addWidget(dismissBtn);
+    btnRow->addWidget(exportBtn);
+    layout->addLayout(btnRow);
+
+    connect(dismissBtn, &QPushButton::clicked, &dialog, &QDialog::reject);
+    connect(exportBtn, &QPushButton::clicked, &dialog, [&] {
+      shouldExport = true;
+      dialog.accept();
+    });
+
+    dialog.exec();
+    if (shouldExport) {
+      exportDiagnosticFeedbackInteractive(true);
+    }
+  }
+
+  void setChannelSnapshotErrorForTest(int role, const QString &error) {
+    Snapshot *target = nullptr;
+    switch (static_cast<CameraRole>(role)) {
+    case CameraRole::Scene:
+      target = &sceneSnapshot_;
+      break;
+    case CameraRole::LeftEye:
+      target = &eyeSnapshot_;
+      break;
+    case CameraRole::RightEye:
+      target = &rightEyeSnapshot_;
+      break;
+    }
+    if (target == nullptr) {
+      return;
+    }
+    target->hasFrame = false;
+    target->error = error.toStdString();
+    refreshStatus();
+    update();
+  }
+
+  [[nodiscard]] QString cameraRowErrorTextForTest(int role) const {
+    return cameraRowErrorText(static_cast<CameraRole>(role));
+  }
+
+  [[nodiscard]] bool bannerFeedbackButtonVisibleForTest() const {
+    return bannerFeedbackButtonVisible();
+  }
+
+  [[nodiscard]] QRectF infoFeedbackButtonRectForTest() const {
+    return infoFeedbackButtonRect(panelTop(Panel::Info));
+  }
+
+  [[nodiscard]] QString actionFeedbackTextForTest() const {
+    return actionFeedback_;
+  }
+
   void resetPanelAnimationForTest() {
     resetPanelAnimation();
     update();
@@ -2214,11 +2530,21 @@ protected:
     const bool nextSaveLocationHovered =
         panel_ == Panel::Settings &&
         saveLocationRect(panelTop(Panel::Settings)).contains(point);
+    const bool nextInfoFeedbackHovered =
+        panel_ == Panel::Info &&
+        infoFeedbackButtonRect(panelTop(Panel::Info)).contains(point);
+    const bool nextBannerFeedbackHovered =
+        bannerFeedbackButtonVisible() &&
+        bannerFeedbackButtonRect().contains(point);
     if (next != hoveredAction_ || nextHoverValid != hoverValid_ ||
-        nextSaveLocationHovered != saveLocationHovered_) {
+        nextSaveLocationHovered != saveLocationHovered_ ||
+        nextInfoFeedbackHovered != infoFeedbackHovered_ ||
+        nextBannerFeedbackHovered != bannerFeedbackHovered_) {
       hoveredAction_ = next;
       hoverValid_ = nextHoverValid;
       saveLocationHovered_ = nextSaveLocationHovered;
+      infoFeedbackHovered_ = nextInfoFeedbackHovered;
+      bannerFeedbackHovered_ = nextBannerFeedbackHovered;
       refreshInteractiveCursor();
       update();
     }
@@ -2236,6 +2562,8 @@ protected:
     hoveredAction_ = Action::Info;
     hoverValid_ = false;
     saveLocationHovered_ = false;
+    infoFeedbackHovered_ = false;
+    bannerFeedbackHovered_ = false;
     refreshInteractiveCursor();
     update();
   }
@@ -2247,6 +2575,11 @@ protected:
     const QPointF point = designPoint(event->position());
     if (recordingWearerConfirmationPending_ &&
         notificationBarRect(true).contains(point)) {
+      return;
+    }
+    if (bannerFeedbackButtonVisible() &&
+        bannerFeedbackButtonRect().contains(point)) {
+      exportDiagnosticFeedbackInteractive(false);
       return;
     }
     if (handlePanelClick(point)) {
@@ -2374,6 +2707,28 @@ private:
     }
     transientNotificationElapsed_.restart();
     update();
+  }
+
+  void setStickyActionFeedback(const QString &message) {
+    actionFeedback_ = message;
+    if (actionFeedback_.isEmpty()) {
+      stickyActionFeedbackElapsed_.invalidate();
+    } else {
+      stickyActionFeedbackElapsed_.restart();
+    }
+  }
+
+  [[nodiscard]] bool stickyActionFeedbackActive() const {
+    return !actionFeedback_.isEmpty() &&
+           stickyActionFeedbackElapsed_.isValid() &&
+           stickyActionFeedbackElapsed_.elapsed() < kStickyActionFeedbackDurationMs;
+  }
+
+  [[nodiscard]] bool bannerFeedbackButtonVisible() const {
+    return !demoMode_ && !recording_ && !recordingWearerConfirmationPending_ &&
+           panel_ == Panel::None && renderedPanel_ == Panel::None &&
+           pendingPanel_ == Panel::None && !banner_.isEmpty() &&
+           !transientNotificationActive();
   }
 
   void clearTransientNotification() {
@@ -2826,8 +3181,13 @@ private:
       return;
     }
     if (!result.driverScanComplete || !result.error.isEmpty()) {
+      qCWarning(kAppLog).noquote()
+          << QStringLiteral("Device discovery failed (driverScanComplete=%1, error=%2)")
+                 .arg(result.driverScanComplete ? 1 : 0)
+                 .arg(result.error.isEmpty() ? QStringLiteral("<none>") : result.error);
       if (!capturePipelineStarted_) {
-        actionFeedback_ = QStringLiteral("设备检测失败，软件将自动重试");
+        discoveryFeedback_ = QStringLiteral("设备检测失败，软件将自动重试");
+        setStickyActionFeedback(discoveryFeedback_);
       }
       return;
     }
@@ -2835,6 +3195,8 @@ private:
     setCameraDevicesFromDiscovery(std::move(result.cameraDevices));
     setDriverDevices(std::move(result.driverDevices), false);
     if (result.libuvcAccessBlocked) {
+      qCWarning(kAppLog).noquote()
+          << QStringLiteral("Capture blocked by driver mismatch (libuvcAccessBlocked=1)");
       stopCapturePipelineForDriverSafety(
           QStringLiteral("相机驱动不兼容，请按提示安装驱动"));
       maybeGuideCameraDriverInstall(manualRefresh, false);
@@ -2846,9 +3208,53 @@ private:
         : etcap::autoSelectHardwareKit(cameraDevices_,
               capturePipelineStarted_ ? activeHardwareKit_ : etcap::HardwareKit::Unknown,
               preferredBinocularMode_);
+    {
+      const auto *matchedEye = etcap::selectBestProV1EyeDevice(cameraDevices_);
+      const auto *matchedScene = etcap::selectBestProV1SceneDevice(cameraDevices_);
+      QStringList sigParts;
+      sigParts.push_back(QStringLiteral("kit=%1").arg(QString::fromLatin1(etcap::hardwareKitName(kit))));
+      sigParts.push_back(QStringLiteral("pinned=%1").arg(hardwareKitPinnedByUser_ ? 1 : 0));
+      sigParts.push_back(QStringLiteral("eye=%1").arg(
+          matchedEye != nullptr
+              ? QStringLiteral("%1:%2").arg(matchedEye->vid, 4, 16, QLatin1Char('0')).arg(matchedEye->pid, 4, 16, QLatin1Char('0'))
+              : QStringLiteral("none")));
+      sigParts.push_back(QStringLiteral("scene=%1").arg(
+          matchedScene != nullptr
+              ? QStringLiteral("%1:%2").arg(matchedScene->vid, 4, 16, QLatin1Char('0')).arg(matchedScene->pid, 4, 16, QLatin1Char('0'))
+              : QStringLiteral("none")));
+      for (const auto &dev : cameraDevices_) {
+        sigParts.push_back(QStringLiteral("%1:%2:%3")
+                               .arg(dev.vid, 4, 16, QLatin1Char('0'))
+                               .arg(dev.pid, 4, 16, QLatin1Char('0'))
+                               .arg(dev.mjpgProfiles.size()));
+      }
+      const QString discoverySig = sigParts.join(QLatin1Char('|'));
+      if (manualRefresh || discoverySig != lastLoggedDiscoverySignature_) {
+        lastLoggedDiscoverySignature_ = discoverySig;
+        qCInfo(kAppLog).noquote()
+            << QStringLiteral("Discovery match: total=%1, kit=%2 (pinned=%3), proV1Eye=%4, proV1Scene=%5")
+                   .arg(cameraDevices_.size())
+                   .arg(QString::fromLatin1(etcap::hardwareKitName(kit)))
+                   .arg(hardwareKitPinnedByUser_ ? 1 : 0)
+                   .arg(matchedEye != nullptr
+                            ? QStringLiteral("%1:%2 \"%3\"")
+                                  .arg(matchedEye->vid, 4, 16, QLatin1Char('0'))
+                                  .arg(matchedEye->pid, 4, 16, QLatin1Char('0'))
+                                  .arg(QString::fromStdString(matchedEye->product))
+                            : QStringLiteral("NONE"))
+                   .arg(matchedScene != nullptr
+                            ? QStringLiteral("%1:%2 \"%3\"")
+                                  .arg(matchedScene->vid, 4, 16, QLatin1Char('0'))
+                                  .arg(matchedScene->pid, 4, 16, QLatin1Char('0'))
+                                  .arg(QString::fromStdString(matchedScene->product))
+                            : QStringLiteral("NONE"));
+      }
+    }
     if (kit == etcap::HardwareKit::Unknown ||
         (cameraDevices_.empty() && !cameraDevicesInjectedForTest_)) {
       if (capturePipelineStarted_) {
+        qCWarning(kAppLog).noquote()
+            << QStringLiteral("Stopping capture pipeline: kit became Unknown or 0 devices");
         stopNearEyeProcessor();
         stopAllCameraStreams();
         capturePipelineStarted_ = false;
@@ -2864,12 +3270,13 @@ private:
                             .arg(dev.pid, 4, 16, QLatin1Char('0'))
                             .toUpper());
         }
-        actionFeedback_ = QStringLiteral("已检测到 %1 路相机 (%2)，请插齐 Pro V1 前视与眼相机")
-                              .arg(cameraDevices_.size())
-                              .arg(ids.join(QStringLiteral(", ")));
+        discoveryFeedback_ = QStringLiteral("已检测到 %1 路相机 (%2)，请插齐 Pro V1 前视与眼相机")
+                                 .arg(cameraDevices_.size())
+                                 .arg(ids.join(QStringLiteral(", ")));
       } else {
-        actionFeedback_ = QStringLiteral("等待设备连接，请插好 Pro V1 的所有摄像头");
+        discoveryFeedback_ = QStringLiteral("等待设备连接，请插好 Pro V1 的所有摄像头");
       }
+      actionFeedback_ = discoveryFeedback_;
       return;
     }
 
@@ -2890,8 +3297,9 @@ private:
     observeEyeChannelHardwareConnection();
     if (!capturePipelineStarted_) {
       startCapturePipeline();
-      actionFeedback_ = QStringLiteral("已识别 %1，正在启动预览…")
-                            .arg(QString::fromLatin1(etcap::hardwareKitDisplayName(kit)));
+      discoveryFeedback_ = QStringLiteral("已识别 %1，正在启动预览…")
+                               .arg(QString::fromLatin1(etcap::hardwareKitDisplayName(kit)));
+      actionFeedback_ = discoveryFeedback_;
     }
   }
 
@@ -3375,6 +3783,27 @@ private:
       return;
     }
 
+    const auto formatSpecForLog = [](const CameraSpec &s) {
+      return QStringLiteral("%1=%2:%3 %4x%5@%6(act:%7) path=%8")
+          .arg(QString::fromStdString(s.label))
+          .arg(s.vid, 4, 16, QLatin1Char('0'))
+          .arg(s.pid, 4, 16, QLatin1Char('0'))
+          .arg(s.width)
+          .arg(s.height)
+          .arg(s.descriptorFps)
+          .arg(s.actualFps)
+          .arg(s.dshowDevicePath.empty() ? QStringLiteral("<auto>")
+                                         : QString::fromStdString(s.dshowDevicePath));
+    };
+    qCInfo(kAppLog).noquote()
+        << QStringLiteral("Applying camera config (restart=%1, kit=%2, manualSceneKey=%3): %4 | %5 | %6")
+               .arg(restartStreams ? 1 : 0)
+               .arg(QString::fromLatin1(etcap::hardwareKitName(activeHardwareKit_)))
+               .arg(sceneCameraKey_.isEmpty() ? QStringLiteral("<auto>") : sceneCameraKey_)
+               .arg(formatSpecForLog(sceneSpec),
+                    formatSpecForLog(leftSpec),
+                    formatSpecForLog(rightSpec));
+
     stopNearEyeProcessor();
     if (activeHardwareKit_ == etcap::HardwareKit::OneToThreePro) {
       stopAllCameraStreams();
@@ -3539,9 +3968,14 @@ private:
       }
     }
     persistCameraSelection(role, key, profileKey);
+    qCInfo(kAppLog).noquote()
+        << QStringLiteral("User camera selection updated: role=%1, key=%2, profile=%3")
+               .arg(static_cast<int>(role))
+               .arg(key.isEmpty() ? QStringLiteral("<auto>") : key)
+               .arg(profileKey.isEmpty() ? QStringLiteral("<default>") : profileKey);
     applyCameraConfiguration(true);
-    actionFeedback_ = profileKey.isEmpty() ? QStringLiteral("相机选择已更新")
-                                           : QStringLiteral("画面规格已更新");
+    setStickyActionFeedback(profileKey.isEmpty() ? QStringLiteral("相机选择已更新")
+                                                 : QStringLiteral("画面规格已更新"));
     refreshStatus();
     update();
   }
@@ -3828,9 +4262,31 @@ private:
   }
 
   [[nodiscard]] QString missingCameraBannerText() const {
-    return etcap::missingCameraBannerText(
+    return etcap::missingCameraBannerTextWithErrors(
         eyeSnapshot_.hasFrame, rightEyeSnapshot_.hasFrame,
-        sceneSnapshot_.hasFrame, binocularMode_);
+        sceneSnapshot_.hasFrame, binocularMode_,
+        eyeSnapshot_.error, rightEyeSnapshot_.error, sceneSnapshot_.error,
+        activeHardwareKit_ == etcap::HardwareKit::ProV1);
+  }
+
+  [[nodiscard]] QString cameraRowErrorText(CameraRole role) const {
+    const Snapshot *snap = nullptr;
+    switch (role) {
+    case CameraRole::Scene:
+      snap = &sceneSnapshot_;
+      break;
+    case CameraRole::LeftEye:
+      snap = &eyeSnapshot_;
+      break;
+    case CameraRole::RightEye:
+      snap = &rightEyeSnapshot_;
+      break;
+    }
+    if (snap == nullptr || snap->hasFrame) {
+      return {};
+    }
+    const auto summary = etcap::summarizeCameraError(snap->error);
+    return summary.hasError() ? summary.shortText : QString();
   }
 
   [[nodiscard]] bool nearEyeProcessorsReadyForOperation() const {
@@ -3995,12 +4451,17 @@ private:
       installEyeChannelRawFrameObserver(nearEyeProcessor_,
                                         etcap::EyeChannelStream::CurrentLeft);
       nearEyeProcessorRunning_ = true;
+      qCInfo(kAppLog).noquote()
+          << QStringLiteral("Near-eye processor ready: backend=%1")
+                 .arg(nearEyeProcessor_.backendName());
     } else {
       nearEyeProcessorError_ =
           result.leftError.isEmpty()
               ? QStringLiteral("Near-eye processor could not start.")
               : result.leftError;
-      actionFeedback_ = QStringLiteral("近眼检测不可用，软件将自动重试");
+      qCWarning(kAppLog).noquote()
+          << QStringLiteral("Near-eye processor startup FAILED: %1").arg(nearEyeProcessorError_);
+      setStickyActionFeedback(QStringLiteral("近眼检测不可用，软件将自动重试"));
       return;
     }
     if (result.right != nullptr) {
@@ -4008,15 +4469,21 @@ private:
       installEyeChannelRawFrameObserver(rightNearEyeProcessor_,
                                         etcap::EyeChannelStream::CurrentRight);
       rightNearEyeProcessorRunning_ = true;
+      qCInfo(kAppLog).noquote()
+          << QStringLiteral("Right near-eye processor ready: backend=%1")
+                 .arg(rightNearEyeProcessor_.backendName());
     } else if (binocularMode_ && rightEye_.enabled()) {
       rightNearEyeProcessorError_ =
           result.rightError.isEmpty()
               ? QStringLiteral("Right near-eye processor could not start.")
               : result.rightError;
-      actionFeedback_ = QStringLiteral("右眼检测不可用，软件将自动重试");
+      qCWarning(kAppLog).noquote()
+          << QStringLiteral("Right near-eye processor startup FAILED: %1")
+                 .arg(rightNearEyeProcessorError_);
+      setStickyActionFeedback(QStringLiteral("右眼检测不可用，软件将自动重试"));
       return;
     }
-    actionFeedback_ = QStringLiteral("近眼检测已就绪");
+    setStickyActionFeedback(QStringLiteral("近眼检测已就绪"));
   }
 
   void stopNearEyeProcessor() {
@@ -5540,10 +6007,22 @@ private:
     }
     banner_ = missingCameraBanner;
     stage_.clear();
+    const bool allCamerasLive =
+        eyeLive && sceneLive && (!binocularMode_ || rightEyeSnapshot_.hasFrame);
+    if (allCamerasLive) {
+      discoveryFeedback_.clear();
+    }
     cameraState_ = eyeLive ? QStringLiteral("近眼相机 · %1 FPS").arg(eyeSnapshot_.fps, 0, 'f', 0) :
                    (sceneLive ? QStringLiteral("前视相机 · %1 FPS").arg(sceneSnapshot_.fps, 0, 'f', 0) :
                     QStringLiteral("设备连接中"));
-    actionFeedback_.clear();
+    if (stickyActionFeedbackActive()) {
+      // Preserve recent explicit user/system feedback for a few seconds instead
+      // of wiping it on the next 30Hz refresh tick.
+    } else if (!allCamerasLive && !demoMode_ && !discoveryFeedback_.isEmpty()) {
+      actionFeedback_ = discoveryFeedback_;
+    } else {
+      actionFeedback_.clear();
+    }
   }
 
   void drawScenePreview(QPainter &painter) {
@@ -5861,6 +6340,20 @@ private:
     painter.drawText(textRect, Qt::AlignHCenter | Qt::AlignVCenter,
                      fittedMessage);
 
+    if (bannerFeedbackButtonVisible()) {
+      const QRectF btnRect = bannerFeedbackButtonRect();
+      painter.setBrush(bannerFeedbackHovered_ ? QColor(238, 38, 49, 215)
+                                              : QColor(28, 28, 32, 224));
+      painter.setPen(QPen(bannerFeedbackHovered_ ? QColor(255, 130, 136, 220)
+                                                 : QColor(225, 94, 103, 150),
+                          1));
+      painter.drawRoundedRect(btnRect, 3, 3);
+      setPainterFont(painter, 11, QFont::DemiBold, 0.2);
+      painter.setPen(color("#ffffff"));
+      painter.drawText(btnRect, Qt::AlignHCenter | Qt::AlignVCenter,
+                       QStringLiteral("反馈问题"));
+    }
+
     painter.restore();
   }
 
@@ -5875,18 +6368,21 @@ private:
     if (!sceneStatusTextVisible()) {
       return;
     }
+    const bool hasBanner = !currentNotificationText().isEmpty();
     if (!stage_.isEmpty()) {
       setPainterFont(painter, 15, QFont::Normal, 1.0);
       painter.setPen(color("#858588"));
-      painter.drawText(QRectF(358, 574, 694, 24),
+      painter.drawText(QRectF(358, 566, 694, 24),
                        Qt::AlignHCenter | Qt::AlignVCenter, stage_);
     }
     if (!actionFeedback_.isEmpty()) {
-      setPainterFont(painter, 10, QFont::Normal, 2.0);
-      painter.setPen(color("#6e6e71"));
-      painter.drawText(QRectF(358, 600, 694, 20),
-                       Qt::AlignHCenter | Qt::AlignVCenter,
-                       actionFeedback_);
+      setPainterFont(painter, 11, QFont::Normal, 0.4);
+      painter.setPen(hasBanner ? color("#b8b8be") : color("#8c8c92"));
+      const QRectF feedbackRect =
+          hasBanner ? QRectF(358, 638, 436, 22) : QRectF(358, 600, 694, 20);
+      const QString fitted = QFontMetrics(painter.font()).elidedText(
+          actionFeedback_, Qt::ElideRight, static_cast<int>(feedbackRect.width()));
+      painter.drawText(feedbackRect, Qt::AlignHCenter | Qt::AlignVCenter, fitted);
     }
   }
 
@@ -5911,6 +6407,12 @@ private:
     const bool hasLiveRate = snapshot.hasFrame &&
                              std::isfinite(snapshot.fps) && snapshot.fps > 0.0;
     const double frequency = hasLiveRate ? snapshot.fps : 0.0;
+    if (!snapshot.hasFrame) {
+      const auto err = etcap::summarizeCameraError(snapshot.error);
+      if (err.hasError()) {
+        return QStringLiteral("%1: %2").arg(label, err.shortText);
+      }
+    }
     return QStringLiteral("%1: %2, Frequency: %3 fps")
         .arg(label,
              snapshot.hasFrame ? QStringLiteral("streaming")
@@ -5923,6 +6425,12 @@ private:
                              std::isfinite(sceneSnapshot_.fps) &&
                              sceneSnapshot_.fps > 0.0;
     const double frequency = hasLiveRate ? sceneSnapshot_.fps : 0.0;
+    if (!sceneSnapshot_.hasFrame) {
+      const auto err = etcap::summarizeCameraError(sceneSnapshot_.error);
+      if (err.hasError()) {
+        return QStringLiteral("World Camera: %1").arg(err.shortText);
+      }
+    }
     return QStringLiteral("World Camera: %1, Frequency: %2 fps")
         .arg(sceneSnapshot_.hasFrame ? QStringLiteral("streaming")
                                      : QStringLiteral("initialising"))
@@ -6085,6 +6593,17 @@ private:
     painter.drawText(QRectF(819, top + 98, 240, 20), Qt::AlignLeft | Qt::AlignVCenter, expiryText);
     painter.setPen(color("#22c997"));
     painter.drawText(QRectF(819, top + 122, 240, 20), Qt::AlignLeft | Qt::AlignVCenter, remainText);
+
+    painter.setPen(QPen(QColor(255, 255, 255, 25), 1));
+    painter.drawLine(QPointF(819, top + 150), QPointF(1059, top + 150));
+    const QRectF feedbackRect = infoFeedbackButtonRect(top);
+    painter.setBrush(infoFeedbackHovered_ ? QColor(238, 38, 49, 48) : QColor(34, 34, 38, 235));
+    painter.setPen(QPen(infoFeedbackHovered_ ? color("#ee2631") : QColor(255, 255, 255, 48), 1));
+    painter.drawRoundedRect(feedbackRect, 2, 2);
+    setPainterFont(painter, 11, QFont::Medium, 0.3);
+    painter.setPen(infoFeedbackHovered_ ? color("#ffffff") : color("#e6e6e8"));
+    painter.drawText(feedbackRect, Qt::AlignHCenter | Qt::AlignVCenter,
+                     QStringLiteral("反馈问题（导出诊断包）"));
     painter.restore();
   }
 
@@ -6101,10 +6620,13 @@ private:
     const QString deviceValue = metrics.elidedText(assignment, Qt::ElideMiddle, 115);
     painter.drawText(QRectF(924, top + 5, 125, 14), Qt::AlignRight | Qt::AlignVCenter, deviceValue);
     setPainterFont(painter, 8, QFont::Normal, 0.0);
-    painter.setPen(color("#6f6f75"));
+    const QString rowError = cameraRowErrorText(role);
+    const bool showError = !rowError.isEmpty();
+    painter.setPen(showError ? color("#ff6b72") : color("#6f6f75"));
     QFontMetrics profileMetrics(painter.font());
+    const QString subText = showError ? rowError : cameraProfileSelectionLabel(role);
     const QString profileValue =
-        profileMetrics.elidedText(cameraProfileSelectionLabel(role), Qt::ElideMiddle, 115);
+        profileMetrics.elidedText(subText, showError ? Qt::ElideRight : Qt::ElideMiddle, 125);
     painter.drawText(QRectF(924, top + 20, 125, 13), Qt::AlignRight | Qt::AlignVCenter, profileValue);
     if (selectable) {
       painter.setPen(color("#68686d"));
@@ -6288,7 +6810,8 @@ private:
   }
 
   void refreshInteractiveCursor() {
-    setCursor(hoverValid_ || saveLocationHovered_
+    setCursor(hoverValid_ || saveLocationHovered_ || infoFeedbackHovered_ ||
+                      bannerFeedbackHovered_
                   ? Qt::PointingHandCursor
                   : Qt::ArrowCursor);
   }
@@ -6358,6 +6881,10 @@ private:
         showCameraSelectionMenu(CameraRole::Scene);
         return true;
       }
+    }
+    if (panel_ == Panel::Info && infoFeedbackButtonRect(top).contains(point)) {
+      exportDiagnosticFeedbackInteractive(false);
+      return true;
     }
     return true;
   }
@@ -7391,8 +7918,12 @@ private:
     }
     if (panel != Panel::Settings) {
       saveLocationHovered_ = false;
-      refreshInteractiveCursor();
     }
+    if (panel != Panel::Info) {
+      infoFeedbackHovered_ = false;
+    }
+    bannerFeedbackHovered_ = false;
+    refreshInteractiveCursor();
     if (renderedPanel_ == panel) {
       panel_ = panel;
       pendingPanel_ = Panel::None;
@@ -7416,6 +7947,7 @@ private:
     panel_ = Panel::None;
     pendingPanel_ = Panel::None;
     saveLocationHovered_ = false;
+    infoFeedbackHovered_ = false;
     refreshInteractiveCursor();
     if (renderedPanel_ == Panel::None) {
       panelOpacity_ = 0.0;
@@ -7457,11 +7989,12 @@ private:
     panelFadeTargetOpacity_ = 0.0;
     panelFadeElapsed_.invalidate();
     saveLocationHovered_ = false;
+    infoFeedbackHovered_ = false;
     refreshInteractiveCursor();
   }
 
   [[nodiscard]] QString liveRuntimeSummary() const {
-    return QStringLiteral(
+    QString summary = QStringLiteral(
                "kit=%1 | lite120=%2 | backend=%3 | scene_has_frame=%4 (%5 fps, %6x%7) | "
                "left_has_frame=%8 (%9 fps, %10x%11) | right_has_frame=%12 (%13 fps, %14x%15) | "
                "left_lraspp=%16 (running=%17, pupil=%18, eye3d=%19) | "
@@ -7489,6 +8022,16 @@ private:
         .arg(rightNearEyeProcessorRunning_ ? 1 : 0)
         .arg(rightNearEyeResult_.pupilDetected ? 1 : 0)
         .arg(rightNearEyeResult_.eyeModelValid ? 1 : 0);
+    if (!sceneSnapshot_.error.empty()) {
+      summary += QStringLiteral(" | scene_err=%1").arg(QString::fromStdString(sceneSnapshot_.error));
+    }
+    if (!eyeSnapshot_.error.empty()) {
+      summary += QStringLiteral(" | eye_err=%1").arg(QString::fromStdString(eyeSnapshot_.error));
+    }
+    if (binocularMode_ && !rightEyeSnapshot_.error.empty()) {
+      summary += QStringLiteral(" | right_err=%1").arg(QString::fromStdString(rightEyeSnapshot_.error));
+    }
+    return summary;
   }
 
   CameraCapture scene_;
@@ -7544,6 +8087,8 @@ private:
   bool analysisWriterFailed_ = false;
   bool hoverValid_ = false;
   bool saveLocationHovered_ = false;
+  bool infoFeedbackHovered_ = false;
+  bool bannerFeedbackHovered_ = false;
   bool draggingOverlayOpacity_ = false;
   bool draggingEyePreviewSize_ = false;
   bool showGaze_ = true;
@@ -7624,6 +8169,7 @@ private:
   QElapsedTimer recordingElapsed_;
   QElapsedTimer packagingFeedbackElapsed_;
   QElapsedTimer transientNotificationElapsed_;
+  QElapsedTimer stickyActionFeedbackElapsed_;
   Snapshot eyeSnapshot_;
   Snapshot rightEyeSnapshot_;
   Snapshot sceneSnapshot_;
@@ -7653,6 +8199,8 @@ private:
   QString stage_ = QStringLiteral("设备连接中");
   QString cameraState_ = QStringLiteral("设备连接中");
   QString actionFeedback_ = QStringLiteral("正在扫描可用设备");
+  QString discoveryFeedback_;
+  QString lastLoggedDiscoverySignature_;
   QString applicationLicenseWarningText_;
   QString transientNotification_;
   QString nearEyeProcessorError_;
@@ -7883,6 +8431,53 @@ QString ExperienceWindow::liveRuntimeSummary() const {
     return acquisitionPage_->runtimeSummaryFromHost();
   }
   return QStringLiteral("locked=%1").arg(applicationLocked_ ? 1 : 0);
+}
+
+void ExperienceWindow::promptPreviousCrashFeedback() {
+  if (acquisitionPage_ != nullptr && !applicationLocked_) {
+    acquisitionPage_->promptPreviousCrashFeedback();
+  }
+}
+
+etcap::FeedbackBundleResult ExperienceWindow::exportDiagnosticFeedbackToPath(
+    const QString &zipPath) {
+  if (acquisitionPage_ != nullptr) {
+    return acquisitionPage_->exportDiagnosticFeedbackToPath(zipPath);
+  }
+  etcap::FeedbackBundleRequest req;
+  req.outputZipPath = zipPath;
+  req.runtimeSummary = liveRuntimeSummary();
+  return etcap::AppLogger::instance().createFeedbackBundle(req);
+}
+
+void ExperienceWindow::setChannelSnapshotErrorForTest(int role,
+                                                       const QString &error) {
+  if (acquisitionPage_ != nullptr) {
+    acquisitionPage_->setChannelSnapshotErrorForTest(role, error);
+  }
+}
+
+QString ExperienceWindow::cameraRowErrorTextForTest(int role) const {
+  return acquisitionPage_ == nullptr
+             ? QString()
+             : acquisitionPage_->cameraRowErrorTextForTest(role);
+}
+
+bool ExperienceWindow::bannerFeedbackButtonVisibleForTest() const {
+  return acquisitionPage_ != nullptr &&
+         acquisitionPage_->bannerFeedbackButtonVisibleForTest();
+}
+
+QRectF ExperienceWindow::infoFeedbackButtonRectForTest() const {
+  return acquisitionPage_ == nullptr
+             ? QRectF()
+             : acquisitionPage_->infoFeedbackButtonRectForTest();
+}
+
+QString ExperienceWindow::actionFeedbackTextForTest() const {
+  return acquisitionPage_ == nullptr
+             ? QString()
+             : acquisitionPage_->actionFeedbackTextForTest();
 }
 
 void ExperienceWindow::enterPlaybackMode() {

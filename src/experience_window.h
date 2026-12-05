@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app_logger.h"
 #include "application_license.h"
 #include "camera_capture.h"
 #include "camera_driver_manager.h"
@@ -66,6 +67,15 @@ public:
   void selectHardwareKit(etcap::HardwareKit kit, bool liteHighFps = false);
   void setRawRecordingAllowed(bool allowed);
   [[nodiscard]] QString liveRuntimeSummary() const;
+  void promptPreviousCrashFeedback();
+  [[nodiscard]] etcap::FeedbackBundleResult exportDiagnosticFeedbackToPath(
+      const QString &zipPath);
+
+  void setChannelSnapshotErrorForTest(int role, const QString &error);
+  [[nodiscard]] QString cameraRowErrorTextForTest(int role) const;
+  [[nodiscard]] bool bannerFeedbackButtonVisibleForTest() const;
+  [[nodiscard]] QRectF infoFeedbackButtonRectForTest() const;
+  [[nodiscard]] QString actionFeedbackTextForTest() const;
 
   [[nodiscard]] bool applicationLockedForTest() const noexcept;
   [[nodiscard]] QString applicationLicenseWarningTextForTest() const;

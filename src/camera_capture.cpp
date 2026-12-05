@@ -8,6 +8,8 @@
 
 #include <libuvc/libuvc.h>
 
+#include <QtCore/QLoggingCategory>
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -19,6 +21,8 @@
 #include <utility>
 
 namespace {
+
+Q_LOGGING_CATEGORY(kCameraLog, "camera")
 
 constexpr int kDetachKernelDriver = 0;
 constexpr int kReconnectRetryIntervalMs = 2000;
@@ -133,6 +137,14 @@ std::vector<etcap::CameraDeviceInfo> enumerateDirectShowCameraDevices() {
     // Keep known glasses devices AND any USB camera exposing MJPG capabilities
     // so alternate scene camera batches can be matched by capability or chosen manually.
     if (!knownGlasses && !hasMjpg) {
+      if (!dev.probeError.empty()) {
+        qCWarning(kCameraLog).noquote()
+            << QStringLiteral("Filtered out DirectShow device %1:%2 \"%3\" (knownGlasses=0, mjpg=0, probeErr=%4)")
+                   .arg(dev.vid, 4, 16, QLatin1Char('0'))
+                   .arg(dev.pid, 4, 16, QLatin1Char('0'))
+                   .arg(QString::fromStdString(dev.friendlyName),
+                        QString::fromStdString(dev.probeError));
+      }
       continue;
     }
     etcap::CameraDeviceInfo info;
@@ -146,6 +158,8 @@ std::vector<etcap::CameraDeviceInfo> enumerateDirectShowCameraDevices() {
     info.hardwareKit = etcap::classifyHardwareKit(dev.vid, dev.pid);
     info.cameraModel = etcap::classifyCameraByVidPid(dev.vid, dev.pid);
     info.backend = etcap::CaptureBackend::DirectShowNative;
+    info.probeError = dev.probeError;
+    info.probeElapsedMs = dev.probeElapsedMs;
     for (const auto &mode : dev.mjpgModes) {
       const bool isProEye240 =
           (dev.vid == etcap::kProEyeCameraVid &&
@@ -657,14 +671,34 @@ void CameraCapture::uvcFrameCallback(uvc_frame_t *frame, void *userPtr) {
 
 void CameraCapture::runSafely() {
   try {
+    qCInfo(kCameraLog).noquote()
+        << QStringLiteral("[%1] Capture thread start (backend=%2, vid:pid=%3:%4, req=%5x%6@%7, pinnedPath=%8)")
+               .arg(QString::fromStdString(spec_.label),
+                    QString::fromLatin1(etcap::captureBackendName(spec_.backend)))
+               .arg(spec_.vid, 4, 16, QLatin1Char('0'))
+               .arg(spec_.pid, 4, 16, QLatin1Char('0'))
+               .arg(spec_.width)
+               .arg(spec_.height)
+               .arg(spec_.descriptorFps)
+               .arg(spec_.dshowDevicePath.empty() ? QStringLiteral("<auto>")
+                                                  : QString::fromStdString(spec_.dshowDevicePath));
     if (spec_.backend == etcap::CaptureBackend::DirectShowNative) {
       runDirectShow();
     } else {
       runLibUvc();
     }
+    qCInfo(kCameraLog).noquote()
+        << QStringLiteral("[%1] Capture thread exited cleanly")
+               .arg(QString::fromStdString(spec_.label));
   } catch (const std::exception &ex) {
+    qCWarning(kCameraLog).noquote()
+        << QStringLiteral("[%1] Camera thread exception: %2")
+               .arg(QString::fromStdString(spec_.label), QString::fromUtf8(ex.what()));
     setError(std::string("Camera thread exception: ") + ex.what());
   } catch (...) {
+    qCWarning(kCameraLog).noquote()
+        << QStringLiteral("[%1] Camera thread failed with unknown exception")
+               .arg(QString::fromStdString(spec_.label));
     setError("Camera thread failed with an unknown exception.");
   }
 }
@@ -679,8 +713,11 @@ void CameraCapture::runDirectShow() {
     std::string devicePath = forceFreshEnumeration ? std::string{} : spec_.dshowDevicePath;
     int effectiveVid = spec_.vid;
     int effectivePid = spec_.pid;
+    const bool usedCachedPath = !devicePath.empty();
     if (devicePath.empty()) {
+      const double enumStartSec = etcap::nowSteadySeconds();
       const auto devices = enumerateDirectShowCameraDevices();
+      const double enumElapsedMs = (etcap::nowSteadySeconds() - enumStartSec) * 1000.0;
       CameraSpec searchSpec = spec_;
       if (forceFreshEnumeration) {
         searchSpec.dshowDevicePath.clear();
@@ -692,6 +729,25 @@ void CameraCapture::runDirectShow() {
         devicePath = matched->dshowDevicePath;
         effectiveVid = matched->vid;
         effectivePid = matched->pid;
+        qCInfo(kCameraLog).noquote()
+            << QStringLiteral("[%1] Fresh enum matched %2:%3 \"%4\" in %5 ms (candidates=%6, forceFresh=%7, path=%8)")
+                   .arg(QString::fromStdString(spec_.label))
+                   .arg(matched->vid, 4, 16, QLatin1Char('0'))
+                   .arg(matched->pid, 4, 16, QLatin1Char('0'))
+                   .arg(QString::fromStdString(matched->product))
+                   .arg(enumElapsedMs, 0, 'f', 1)
+                   .arg(devices.size())
+                   .arg(forceFreshEnumeration ? 1 : 0)
+                   .arg(QString::fromStdString(devicePath));
+      } else {
+        qCWarning(kCameraLog).noquote()
+            << QStringLiteral("[%1] Fresh enum found NO match in %2 ms (candidates=%3, target=%4:%5, attempt=%6)")
+                   .arg(QString::fromStdString(spec_.label))
+                   .arg(enumElapsedMs, 0, 'f', 1)
+                   .arg(devices.size())
+                   .arg(spec_.vid, 4, 16, QLatin1Char('0'))
+                   .arg(spec_.pid, 4, 16, QLatin1Char('0'))
+                   .arg(consecutiveFailures + 1);
       }
     }
     if (devicePath.empty()) {
@@ -718,10 +774,30 @@ void CameraCapture::runDirectShow() {
     etcap::NativeDirectShowBackend backend;
     std::string backendError;
     std::atomic<bool> receivedAnyFrame{false};
+    std::atomic<bool> loggedFirstFrame{false};
+    std::atomic<uint64_t> sessionFrameCount{0};
+    const double openAttemptStartSeconds = etcap::nowSteadySeconds();
+    std::atomic<double> streamRunReadySeconds{openAttemptStartSeconds};
     const bool started = backend.start(
         cfg,
-        [this, &receivedAnyFrame](const etcap::RawFrameView &view) {
+        [this, &receivedAnyFrame, &loggedFirstFrame, &sessionFrameCount,
+         openAttemptStartSeconds, &streamRunReadySeconds, usedCachedPath](const etcap::RawFrameView &view) {
           receivedAnyFrame.store(true, std::memory_order_relaxed);
+          sessionFrameCount.fetch_add(1, std::memory_order_relaxed);
+          if (!loggedFirstFrame.exchange(true, std::memory_order_acq_rel)) {
+            const double runReady = streamRunReadySeconds.load(std::memory_order_acquire);
+            const double afterRunMs = (view.steadySeconds - runReady) * 1000.0;
+            const double totalMs = (view.steadySeconds - openAttemptStartSeconds) * 1000.0;
+            qCInfo(kCameraLog).noquote()
+                << QStringLiteral("[%1] First frame arrived: %2x%3 (%4 bytes), afterRun=%5 ms, totalOpen=%6 ms, cachedPath=%7")
+                       .arg(QString::fromStdString(spec_.label))
+                       .arg(view.width)
+                       .arg(view.height)
+                       .arg(view.bytes)
+                       .arg(afterRunMs, 0, 'f', 1)
+                       .arg(totalMs, 0, 'f', 1)
+                       .arg(usedCachedPath ? 1 : 0);
+          }
           // DirectShow sample time is graph-local; leave hasCaptureTime=false so
           // scene_gaze_export aligns Scene and Eye on the unified host steady_clock.
           onRawFrame(view.data, view.bytes, view.width, view.height, view.sequence, false,
@@ -733,7 +809,15 @@ void CameraCapture::runDirectShow() {
       // Self-check failed to start: clear cached device path so next retry re-enumerates fresh PnP path.
       forceFreshEnumeration = true;
       ++consecutiveFailures;
-      setDisconnected(backendError.empty() ? (spec_.label + " DirectShow start failed") : backendError);
+      const std::string errMsg =
+          backendError.empty() ? (spec_.label + " DirectShow start failed") : backendError;
+      qCWarning(kCameraLog).noquote()
+          << QStringLiteral("[%1] Stream open failed (attempt=%2, cachedPath=%3): %4")
+                 .arg(QString::fromStdString(spec_.label))
+                 .arg(consecutiveFailures)
+                 .arg(usedCachedPath ? 1 : 0)
+                 .arg(QString::fromStdString(errMsg));
+      setDisconnected(errMsg);
       backend.stop();
       waitForReconnectRetry();
       continue;
@@ -745,6 +829,7 @@ void CameraCapture::runDirectShow() {
     }
 
     const double streamStartSeconds = etcap::nowSteadySeconds();
+    streamRunReadySeconds.store(streamStartSeconds, std::memory_order_release);
     lastFrameSeconds_.store(streamStartSeconds);
     fpsStartSeconds_ = streamStartSeconds;
     fpsCount_.store(0);
@@ -766,11 +851,31 @@ void CameraCapture::runDirectShow() {
       }
     }
 
+    const double stopNow = etcap::nowSteadySeconds();
     backend.stop();
     if (stalled && running_.load()) {
       // Re-enumerate fresh device paths on stall or first-frame timeout.
       forceFreshEnumeration = true;
       ++consecutiveFailures;
+      const uint64_t framesReceived = sessionFrameCount.load(std::memory_order_relaxed);
+      if (firstFrameTimedOut) {
+        qCWarning(kCameraLog).noquote()
+            << QStringLiteral("[%1] First-frame self-check TIMEOUT after %2 s (limit=%3 s, cachedPath=%4, attempt=%5, path=%6)")
+                   .arg(QString::fromStdString(spec_.label))
+                   .arg(stopNow - streamStartSeconds, 0, 'f', 2)
+                   .arg(kStreamStallTimeoutSeconds, 0, 'f', 1)
+                   .arg(usedCachedPath ? 1 : 0)
+                   .arg(consecutiveFailures)
+                   .arg(QString::fromStdString(devicePath));
+      } else {
+        qCWarning(kCameraLog).noquote()
+            << QStringLiteral("[%1] Stream STALLED after %2 frames (silent=%3 s, attempt=%4, path=%5)")
+                   .arg(QString::fromStdString(spec_.label))
+                   .arg(framesReceived)
+                   .arg(stopNow - lastFrameSeconds_.load(), 0, 'f', 2)
+                   .arg(consecutiveFailures)
+                   .arg(QString::fromStdString(devicePath));
+      }
       setDisconnected(firstFrameTimedOut
                           ? (spec_.label + " first-frame self-check timeout; re-enumerating...")
                           : (spec_.label + " camera disconnected; retrying..."));

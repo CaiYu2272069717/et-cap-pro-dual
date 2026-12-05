@@ -1,5 +1,28 @@
 # Changelog
 
+## 2026-12-05
+
+### 轻量日志系统、崩溃检测与一键问题反馈打包
+- 新增轻量日志模块（`src/app_logger.h` / `src/app_logger.cpp`），在程序启动最早阶段通过 `qInstallMessageHandler` 接管全部 Qt 日志输出，同时通过纯 C++ 回调桥接 DirectShow 原生后端日志（不引入第三方重型日志库，保持非 Qt 工具零依赖）。
+- 每次启动在 `%LOCALAPPDATA%\XDCLAB\XDCLAB Eye Tracking\logs\` 新建独立日志文件，单文件达 5 MB 自动按分片滚动并保留最近 20 个文件，每次写入实时落盘防丢失。
+- 全链路诊断埋点：
+  - **启动环境**：记录软件版本、构建时间、Windows 版本、CPU/内存、DXGI 枚举的显卡及显存、采集后端、推理后端、屏幕拓扑及脱敏启动参数。
+  - **设备枚举与能力探测**：记录 DirectShow 枚举总耗时、逐设备 `VID:PID` / `FriendlyName` / `DevicePath`、能力探测耗时、失败 `HRESULT` 及全部 MJPG 模式（无变化时自动降噪不刷屏）。
+  - **设备匹配与开流协商**：记录套件认定结果、角色绑定路径（缓存命中 vs 重新枚举）、请求与实际协商模式（精确 vs 回退）、建图耗时、失败 `HRESULT`、真实首帧到达耗时（ms）及首帧超时/断流重试记录。
+- 新增异常退出检测：启动写入 `session_active.json` 运行标记并挂载 Windows 未处理异常兜底，正常退出自动清理；下次启动若检测到上次异常退出，主动弹窗提示一键打包诊断日志。
+- 新增界面 **“反馈问题（导出诊断包）”** 功能：
+  - 在「软件信息」面板常驻入口，并在相机异常/未连接红条旁提供一键快捷按钮（正常出流自动隐藏）。
+  - 内置标准 PKZIP 压缩器一键打包：本次与上次全部日志文件 + `system_info.json`（系统/显卡/枚举设备/各通道实时状态与错误）+ 最近一次录制会话元数据（跳过大体积视频）。
+  - 支持桌面受 Windows 权限保护时的多级自动回退路径（桌面 → 录制目录 `feedback/` → `AppLocalData/feedback/` → 系统临时目录），导出后支持一键打开所在文件夹。
+
+### 相机错误信息上屏与状态反馈修复
+- 新增错误语义映射（`src/camera_error_policy.h`），扩展通知横幅策略（`src/connection_banner_policy.h`），将底层已生成的具体错误（首帧自检超时、MJPG 格式不匹配、`0x80070005` 无权限 / `0x8007001f` 被占用、画面中断、DirectShow `HRESULT` 等）映射为清晰中文提示。
+- 将具体错误接入底部通知横幅、「相机设置」面板对应相机副行（红字提示）、左下角诊断栏以及 `liveRuntimeSummary()`，并修正 Pro V1 单右眼横幅文案。
+- 修复 `refreshStatus()` 在 30 Hz 刷新周期内无条件清空 `actionFeedback_` 导致设备发现/操作提示瞬间消失的问题，拆分持续性发现反馈与带驻留时间的操作提示，并优化横幅激活时的提示排版。
+
+### 单元测试
+- 新增 `app_logger_tests`（覆盖日志捕获、按大小滚动、崩溃标记检测、ZIP 诊断包生成与过滤、相机错误语义映射与横幅拼接），并扩展 `experience_window_tests` 验证错误上屏及信息面板导出入口。
+
 ## 2026-09-02
 
 - Changed scene calibration-marker detection from grayscale to the red channel, matching the red `#f5222d` center dot

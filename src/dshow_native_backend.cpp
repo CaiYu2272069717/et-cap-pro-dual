@@ -12,7 +12,9 @@
 #include <atomic>
 #include <charconv>
 #include <cmath>
+#include <iomanip>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -22,6 +24,45 @@
 namespace etcap {
 namespace {
 using Microsoft::WRL::ComPtr;
+
+std::atomic<DirectShowLogCallback> gLogCallback{nullptr};
+
+void dshowLog(const char *level, const std::string &message) {
+  if (const auto cb = gLogCallback.load(std::memory_order_acquire)) {
+    cb(level, message.c_str());
+    return;
+  }
+  OutputDebugStringA((std::string("ETCAP[dshow][") + level + "] " + message + "\n").c_str());
+}
+
+std::string formatVidPidHex(uint16_t vid, uint16_t pid) {
+  std::ostringstream oss;
+  oss << std::uppercase << std::hex << std::setfill('0')
+      << std::setw(4) << vid << ':' << std::setw(4) << pid;
+  return oss.str();
+}
+
+std::string formatHresult(HRESULT hr) {
+  std::ostringstream oss;
+  oss << "0x" << std::hex << static_cast<unsigned long>(hr);
+  return oss.str();
+}
+
+std::string formatMjpgModes(const std::vector<NativeDirectShowMode> &modes) {
+  if (modes.empty()) {
+    return "none";
+  }
+  std::ostringstream oss;
+  const size_t limit = std::min<size_t>(modes.size(), 12U);
+  for (size_t i = 0; i < limit; ++i) {
+    if (i > 0) oss << ", ";
+    oss << modes[i].width << 'x' << modes[i].height << '@' << modes[i].fps;
+  }
+  if (modes.size() > limit) {
+    oss << " (+" << (modes.size() - limit) << " more)";
+  }
+  return oss.str();
+}
 
 // SDK-independent declarations of the legacy quartz sample grabber ABI.
 constexpr GUID CLSID_SampleGrabber{0xc1f400a0,0x3f08,0x11d3,{0x9f,0x0b,0x00,0x60,0x08,0x03,0x9e,0x37}};
@@ -172,25 +213,55 @@ bool extractMjpgMode(const AM_MEDIA_TYPE &mt, NativeDirectShowMode *outMode) {
   return true;
 }
 
-void probeDeviceMjpgModes(IMoniker *moniker, std::vector<NativeDirectShowMode> *modes) {
+void probeDeviceMjpgModes(IMoniker *moniker, std::vector<NativeDirectShowMode> *modes,
+                          std::string *probeError, double *probeElapsedMs) {
   if (!moniker || !modes) return;
+  const double startSec = nowSteadySeconds();
+  auto finish = [&] {
+    if (probeElapsedMs) {
+      *probeElapsedMs = (nowSteadySeconds() - startSec) * 1000.0;
+    }
+  };
   try {
     ComPtr<IBaseFilter> src;
-    if (FAILED(moniker->BindToObject(nullptr, nullptr, IID_PPV_ARGS(&src))) || !src) return;
+    HRESULT hr = moniker->BindToObject(nullptr, nullptr, IID_PPV_ARGS(&src));
+    if (FAILED(hr) || !src) {
+      if (probeError) *probeError = "BindToObject failed (" + formatHresult(hr) + ")";
+      finish();
+      return;
+    }
     ComPtr<ICaptureGraphBuilder2> builder;
-    if (FAILED(CoCreateInstance(CLSID_CaptureGraphBuilder2, nullptr, CLSCTX_INPROC_SERVER,
-                                IID_PPV_ARGS(&builder))) || !builder) return;
+    hr = CoCreateInstance(CLSID_CaptureGraphBuilder2, nullptr, CLSCTX_INPROC_SERVER,
+                          IID_PPV_ARGS(&builder));
+    if (FAILED(hr) || !builder) {
+      if (probeError) *probeError = "CaptureGraphBuilder2 failed (" + formatHresult(hr) + ")";
+      finish();
+      return;
+    }
     ComPtr<IAMStreamConfig> config;
-    if (FAILED(builder->FindInterface(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, src.Get(),
-                                      IID_PPV_ARGS(&config))) || !config) return;
+    hr = builder->FindInterface(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, src.Get(),
+                                IID_PPV_ARGS(&config));
+    if (FAILED(hr) || !config) {
+      if (probeError) *probeError = "FindInterface(IAMStreamConfig) failed (" + formatHresult(hr) + ")";
+      finish();
+      return;
+    }
     int count = 0, size = 0;
-    if (FAILED(config->GetNumberOfCapabilities(&count, &size)) || count <= 0 || size <= 0) return;
+    hr = config->GetNumberOfCapabilities(&count, &size);
+    if (FAILED(hr) || count <= 0 || size <= 0) {
+      if (probeError) {
+        *probeError = "GetNumberOfCapabilities failed (" + formatHresult(hr) +
+                      ", count=" + std::to_string(count) + ")";
+      }
+      finish();
+      return;
+    }
     std::vector<BYTE> caps(static_cast<size_t>(size));
     for (int i = 0; i < count; ++i) {
       AM_MEDIA_TYPE *raw = nullptr;
-      const HRESULT hr = config->GetStreamCaps(i, &raw, caps.data());
+      const HRESULT capHr = config->GetStreamCaps(i, &raw, caps.data());
       std::unique_ptr<AM_MEDIA_TYPE, DeleteMediaType> mt(raw);
-      if (hr != S_OK || !mt) continue;
+      if (capHr != S_OK || !mt) continue;
       NativeDirectShowMode mode;
       if (!extractMjpgMode(*mt, &mode)) continue;
       const bool dup = std::any_of(modes->begin(), modes->end(), [&](const NativeDirectShowMode &m) {
@@ -204,13 +275,21 @@ void probeDeviceMjpgModes(IMoniker *moniker, std::vector<NativeDirectShowMode> *
       if (areaA != areaB) return areaA > areaB;
       return a.fps > b.fps;
     });
+    if (modes->empty() && probeError) {
+      *probeError = "no MJPG modes among " + std::to_string(count) + " stream caps";
+    }
+  } catch (const std::exception &ex) {
+    if (probeError) *probeError = std::string("exception: ") + ex.what();
   } catch (...) {
     // A busy or third-party virtual camera must never break enumeration of other devices.
+    if (probeError) *probeError = "unknown exception during capability probe";
   }
+  finish();
 }
 
 void setCaptureFormat(IAMStreamConfig *config, const CameraBackendConfig &cfg,
-                      int *negotiatedWidth, int *negotiatedHeight) {
+                      int *negotiatedWidth, int *negotiatedHeight,
+                      int *negotiatedFps, bool *usedFallback) {
   int count = 0, size = 0;
   check(config->GetNumberOfCapabilities(&count, &size), "GetNumberOfCapabilities");
   if (size <= 0 || cfg.descriptorFps <= 0) throw std::runtime_error("Invalid capture capabilities/profile");
@@ -224,6 +303,7 @@ void setCaptureFormat(IAMStreamConfig *config, const CameraBackendConfig &cfg,
   double fallbackScore = -1.0;
   NativeDirectShowMode fallbackMode{};
   const bool allowResolutionFallback = (cfg.label == "Scene" || cfg.width >= 1280);
+  int seenMjpgCount = 0;
 
   for (int i = 0; i < count; ++i) {
     AM_MEDIA_TYPE *raw = nullptr;
@@ -232,6 +312,7 @@ void setCaptureFormat(IAMStreamConfig *config, const CameraBackendConfig &cfg,
     if (hr != S_OK || !mt) continue;
     NativeDirectShowMode mode;
     if (!extractMjpgMode(*mt, &mode)) continue;
+    ++seenMjpgCount;
     const auto interval = matchingInterval(*mt, cfg.width, cfg.height);
     if (interval > 0) {
       const double delta = std::abs(static_cast<double>(interval) - 1e7 / cfg.descriptorFps);
@@ -258,10 +339,18 @@ void setCaptureFormat(IAMStreamConfig *config, const CameraBackendConfig &cfg,
   }
   AM_MEDIA_TYPE *chosen = exactBest ? exactBest.get() : fallbackBest.get();
   const NativeDirectShowMode chosenMode = exactBest ? exactMode : fallbackMode;
-  if (!chosen) throw std::runtime_error("No matching MJPG capture mode: " + cfg.label);
+  if (!chosen) {
+    std::ostringstream oss;
+    oss << "No matching MJPG capture mode: " << cfg.label
+        << " (requested " << cfg.width << 'x' << cfg.height << '@' << cfg.descriptorFps
+        << ", totalCaps=" << count << ", mjpgCaps=" << seenMjpgCount << ')';
+    throw std::runtime_error(oss.str());
+  }
   check(config->SetFormat(chosen), "IAMStreamConfig::SetFormat(MJPG)");
   if (negotiatedWidth) *negotiatedWidth = chosenMode.width;
   if (negotiatedHeight) *negotiatedHeight = chosenMode.height;
+  if (negotiatedFps) *negotiatedFps = chosenMode.fps;
+  if (usedFallback) *usedFallback = !exactBest;
 }
 
 class Callback final : public ISampleGrabberCB {
@@ -317,9 +406,14 @@ private:
 };
 } // namespace
 
+void setDirectShowLogCallback(DirectShowLogCallback callback) {
+  gLogCallback.store(callback, std::memory_order_release);
+}
+
 std::vector<NativeDirectShowDevice> enumerateNativeDirectShowDevices() {
   std::vector<NativeDirectShowDevice> devices;
   std::string failure;
+  const double startSec = nowSteadySeconds();
   try {
     // Use a dedicated OS thread (not std::async's Windows thread pool, whose
     // workers may already be STA-initialized by Qt/Shell/DirectML).
@@ -327,7 +421,7 @@ std::vector<NativeDirectShowDevice> enumerateNativeDirectShowDevices() {
       try {
         Apartment apartment;
         visitDevices([&](IMoniker *moniker, NativeDirectShowDevice d) {
-          probeDeviceMjpgModes(moniker, &d.mjpgModes);
+          probeDeviceMjpgModes(moniker, &d.mjpgModes, &d.probeError, &d.probeElapsedMs);
           devices.push_back(std::move(d));
         });
       } catch (const std::exception &e) {
@@ -340,8 +434,58 @@ std::vector<NativeDirectShowDevice> enumerateNativeDirectShowDevices() {
   } catch (const std::exception &e) {
     failure = e.what();
   }
+  const double elapsedMs = (nowSteadySeconds() - startSec) * 1000.0;
+
   if (!failure.empty()) {
-    OutputDebugStringA(("ETCAP enumerateNativeDirectShowDevices failed: " + failure + "\n").c_str());
+    std::ostringstream oss;
+    oss << "enumerateNativeDirectShowDevices failed in " << std::fixed << std::setprecision(1)
+        << elapsedMs << " ms: " << failure;
+    dshowLog("WARN", oss.str());
+  } else {
+    // Build a signature so idle 2-second polls only dump full device details when
+    // something changes, a probe fails, or enumeration is noticeably slow.
+    std::ostringstream sig;
+    bool anyProbeError = false;
+    for (const auto &d : devices) {
+      sig << d.vid << ':' << d.pid << '|' << d.friendlyName << '|' << canonicalPath(d.devicePath)
+          << '|' << d.mjpgModes.size() << '|' << d.probeError << ';';
+      if (!d.probeError.empty()) {
+        anyProbeError = true;
+      }
+    }
+    static std::mutex lastSigMutex;
+    static std::string lastSignature;
+    static bool hasLoggedOnce = false;
+    bool shouldLogFull = false;
+    {
+      std::lock_guard<std::mutex> lock(lastSigMutex);
+      const std::string currentSig = sig.str();
+      if (!hasLoggedOnce || currentSig != lastSignature || elapsedMs >= 400.0) {
+        shouldLogFull = true;
+        lastSignature = currentSig;
+        hasLoggedOnce = true;
+      }
+    }
+    if (shouldLogFull) {
+      std::ostringstream header;
+      header << "DirectShow enum: " << devices.size() << " video device(s) in "
+             << std::fixed << std::setprecision(1) << elapsedMs << " ms"
+             << (anyProbeError ? " (some probes reported errors)" : "");
+      dshowLog("INFO", header.str());
+      for (size_t i = 0; i < devices.size(); ++i) {
+        const auto &d = devices[i];
+        std::ostringstream line;
+        line << "  dev[" << i << "] vid:pid=" << formatVidPidHex(d.vid, d.pid)
+             << " name=\"" << d.friendlyName << "\""
+             << " probe=" << std::fixed << std::setprecision(1) << d.probeElapsedMs << "ms"
+             << " mjpg=[" << formatMjpgModes(d.mjpgModes) << "]";
+        if (!d.probeError.empty()) {
+          line << " probeErr=\"" << d.probeError << "\"";
+        }
+        line << " path=\"" << d.devicePath << "\"";
+        dshowLog(d.probeError.empty() ? "INFO" : "WARN", line.str());
+      }
+    }
   }
   return devices;
 }
@@ -363,14 +507,32 @@ NativeDirectShowBackend::~NativeDirectShowBackend() = default;
 void NativeDirectShowBackend::stop() { state_.reset(); }
 bool NativeDirectShowBackend::start(const CameraBackendConfig &cfg, FrameCallback onFrame, ErrorCallback onError) {
   stop();
+  const double startSec = nowSteadySeconds();
+  {
+    std::ostringstream oss;
+    oss << "DirectShow start [" << cfg.label << "] vid:pid="
+        << formatVidPidHex(static_cast<uint16_t>(cfg.vid), static_cast<uint16_t>(cfg.pid))
+        << " req=" << cfg.width << 'x' << cfg.height
+        << " descFps=" << cfg.descriptorFps << " actualFps=" << cfg.actualFps
+        << " overrideInterval=" << (cfg.overrideInterval ? 1 : 0)
+        << " path=\"" << cfg.dshowAltName << "\"";
+    dshowLog("INFO", oss.str());
+  }
   try {
     auto s = std::make_unique<State>();
     const auto path = canonicalPath(cfg.dshowAltName);
     ComPtr<IMoniker> match;
+    int scannedMonikers = 0;
     visitDevices([&](IMoniker *moniker, const auto &d) {
+      ++scannedMonikers;
       if (!path.empty() && canonicalPath(d.devicePath) == path) match = moniker;
     });
-    if (!match || !onFrame) throw std::runtime_error("No matching DirectShow device/callback: " + cfg.label);
+    if (!match || !onFrame) {
+      std::ostringstream oss;
+      oss << "No matching DirectShow device/callback: " << cfg.label
+          << " (scanned=" << scannedMonikers << ")";
+      throw std::runtime_error(oss.str());
+    }
     ComPtr<IBaseFilter> src, grab, sink;
     check(match->BindToObject(nullptr, nullptr, IID_PPV_ARGS(&src)), "BindToObject");
     check(CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&s->graph)), "FilterGraph");
@@ -382,7 +544,10 @@ bool NativeDirectShowBackend::start(const CameraBackendConfig &cfg, FrameCallbac
     check(builder->FindInterface(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, src.Get(), IID_PPV_ARGS(&config)), "FindInterface(IAMStreamConfig)");
     int negotiatedWidth = cfg.width;
     int negotiatedHeight = cfg.height;
-    setCaptureFormat(config.Get(), cfg, &negotiatedWidth, &negotiatedHeight); // Must precede RenderStream; no YUY2 fallback.
+    int negotiatedFps = cfg.descriptorFps;
+    bool usedFallback = false;
+    setCaptureFormat(config.Get(), cfg, &negotiatedWidth, &negotiatedHeight,
+                     &negotiatedFps, &usedFallback); // Must precede RenderStream; no YUY2 fallback.
     CameraBackendConfig effectiveCfg = cfg;
     effectiveCfg.width = negotiatedWidth;
     effectiveCfg.height = negotiatedHeight;
@@ -425,8 +590,24 @@ bool NativeDirectShowBackend::start(const CameraBackendConfig &cfg, FrameCallbac
     check(s->graph.As(&s->control), "IMediaControl");
     check(s->control->Run(), "IMediaControl::Run");
     state_ = std::move(s);
+    const double elapsedMs = (nowSteadySeconds() - startSec) * 1000.0;
+    {
+      std::ostringstream oss;
+      oss << "DirectShow started [" << cfg.label << "] negotiated="
+          << negotiatedWidth << 'x' << negotiatedHeight << '@' << negotiatedFps
+          << (usedFallback ? " (fallback)" : " (exact)")
+          << " in " << std::fixed << std::setprecision(1) << elapsedMs << " ms";
+      dshowLog("INFO", oss.str());
+    }
     return true;
   } catch (const std::exception &e) {
+    const double elapsedMs = (nowSteadySeconds() - startSec) * 1000.0;
+    {
+      std::ostringstream oss;
+      oss << "DirectShow start FAILED [" << cfg.label << "] after "
+          << std::fixed << std::setprecision(1) << elapsedMs << " ms: " << e.what();
+      dshowLog("WARN", oss.str());
+    }
     if (onError) onError(e.what());
     return false;
   }
@@ -436,6 +617,7 @@ bool NativeDirectShowBackend::start(const CameraBackendConfig &cfg, FrameCallbac
 #else
 namespace etcap {
 struct NativeDirectShowBackend::State {};
+void setDirectShowLogCallback(DirectShowLogCallback) {}
 NativeDirectShowBackend::NativeDirectShowBackend() = default;
 NativeDirectShowBackend::~NativeDirectShowBackend() = default;
 std::vector<NativeDirectShowDevice> enumerateNativeDirectShowDevices() { return {}; }

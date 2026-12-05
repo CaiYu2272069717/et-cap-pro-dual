@@ -66,6 +66,8 @@ struct CameraDeviceInfo {
   CameraModel cameraModel = CameraModel::Unknown;
   CaptureBackend backend = CaptureBackend::DirectShowNative;
   std::vector<CameraStreamProfile> mjpgProfiles;
+  std::string probeError;
+  double probeElapsedMs = 0.0;
 };
 
 [[nodiscard]] bool preferNativeDirectShowCapture();

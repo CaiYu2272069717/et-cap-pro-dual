@@ -17,7 +17,12 @@ struct NativeDirectShowDevice {
   std::string devicePath; // Unmodified DevicePath from the moniker property bag.
   uint16_t vid = 0, pid = 0;
   std::vector<NativeDirectShowMode> mjpgModes;
+  std::string probeError;
+  double probeElapsedMs = 0.0;
 };
+
+using DirectShowLogCallback = void (*)(const char *level, const char *message);
+void setDirectShowLogCallback(DirectShowLogCallback callback);
 
 std::vector<NativeDirectShowDevice> enumerateNativeDirectShowDevices();
 

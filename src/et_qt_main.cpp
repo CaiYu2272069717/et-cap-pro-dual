@@ -1,6 +1,9 @@
 #include "experience_window.h"
+#include "app_logger.h"
 #include "application_license.h"
+#include "camera_capture.h"
 #include "dialog_theme.h"
+#include "dshow_native_backend.hpp"
 #include "xdc_app_entry.h"
 
 #include <QtCore/QCoreApplication>
@@ -28,6 +31,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <system_error>
@@ -35,6 +39,29 @@
 #include <vector>
 
 namespace {
+
+void directShowToAppLogger(const char *level, const char *message) {
+  QtMsgType type = QtInfoMsg;
+  if (level != nullptr) {
+    if (std::strcmp(level, "WARN") == 0) {
+      type = QtWarningMsg;
+    } else if (std::strcmp(level, "ERROR") == 0) {
+      type = QtCriticalMsg;
+    } else if (std::strcmp(level, "DEBUG") == 0) {
+      type = QtDebugMsg;
+    }
+  }
+  etcap::AppLogger::instance().writeLine(
+      type, QStringLiteral("dshow"),
+      message != nullptr ? QString::fromUtf8(message) : QString());
+}
+
+struct AppLoggerShutdownGuard {
+  ~AppLoggerShutdownGuard() {
+    etcap::setDirectShowLogCallback(nullptr);
+    etcap::AppLogger::instance().shutdown();
+  }
+};
 
 QIcon loadApplicationIcon() {
   QIcon icon;
@@ -175,6 +202,29 @@ int main(int argc, char **argv) {
   app.setOrganizationName(QStringLiteral("XDCLAB"));
   app.setOrganizationDomain(QStringLiteral("xdclab.com"));
   app.setWindowIcon(loadApplicationIcon());
+
+  const QString appVersionText = QStringLiteral("XDCLAB Eye Tracking Pro V1 特供版");
+  etcap::AppLoggerOptions loggerOptions;
+  loggerOptions.appVersion = appVersionText;
+  loggerOptions.installQtMessageHandler = true;
+  loggerOptions.installCrashHandler = true;
+  (void)etcap::AppLogger::instance().initialize(loggerOptions);
+  AppLoggerShutdownGuard loggerShutdownGuard;
+  etcap::setDirectShowLogCallback(&directShowToAppLogger);
+  {
+    const QString captureBackend =
+        etcap::preferNativeDirectShowCapture() ? QStringLiteral("DirectShowNative")
+                                               : QStringLiteral("LibUvc");
+#ifdef ETCAP_HAS_DIRECTML
+    const QString inferenceBackend = QStringLiteral("DirectML/ONNXRuntime");
+#else
+    const QString inferenceBackend = QStringLiteral("CPU/OpenCV");
+#endif
+    const etcap::SystemEnvironmentSnapshot envSnapshot =
+        etcap::collectSystemEnvironment(appVersionText, captureBackend,
+                                        inferenceBackend, app.arguments());
+    etcap::AppLogger::instance().logStartupEnvironment(envSnapshot);
+  }
 
   QString appFontFamily = QStringLiteral("Microsoft YaHei UI");
   const std::filesystem::path fontPath = findRuntimeAsset("NotoSansCJKsc-Regular.otf");
@@ -410,7 +460,7 @@ int main(int argc, char **argv) {
     return 1;
   }
   if (!ownsEndpoint) {
-    qWarning("%s", qPrintable(endpointError));
+    qWarning().noquote() << endpointError;
   }
 
   const bool demoMode = app.arguments().contains(QStringLiteral("--demo"));
@@ -447,6 +497,12 @@ int main(int argc, char **argv) {
   window.show();
   window.raise();
   window.activateWindow();
+  if (!demoMode && autoExitMs <= 0 &&
+      etcap::AppLogger::instance().previousUncleanExit().detected) {
+    QTimer::singleShot(350, &window, [&window] {
+      window.promptPreviousCrashFeedback();
+    });
+  }
   if (autoExitMs > 0) {
     QTimer::singleShot(autoExitMs, &window, [&window, summaryFile] {
       const QString summary = window.liveRuntimeSummary();
@@ -468,7 +524,7 @@ int main(int argc, char **argv) {
   QString associationError;
   if (!etcap::registerXdcFileAssociation(QCoreApplication::applicationFilePath(),
                                          &associationError)) {
-    qWarning("%s", qPrintable(associationError));
+    qWarning().noquote() << associationError;
   }
   if (!xdcArgument.isValid()) {
     QTimer::singleShot(0, &window, [&window, message = xdcArgument.error] {
