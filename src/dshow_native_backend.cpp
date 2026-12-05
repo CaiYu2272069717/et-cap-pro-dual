@@ -257,13 +257,36 @@ void probeDeviceMjpgModes(IMoniker *moniker, std::vector<NativeDirectShowMode> *
       return;
     }
     std::vector<BYTE> caps(static_cast<size_t>(size));
+    std::vector<std::string> nonMjpgSubtypes;
     for (int i = 0; i < count; ++i) {
       AM_MEDIA_TYPE *raw = nullptr;
       const HRESULT capHr = config->GetStreamCaps(i, &raw, caps.data());
       std::unique_ptr<AM_MEDIA_TYPE, DeleteMediaType> mt(raw);
       if (capHr != S_OK || !mt) continue;
       NativeDirectShowMode mode;
-      if (!extractMjpgMode(*mt, &mode)) continue;
+      if (!extractMjpgMode(*mt, &mode)) {
+        if (mt->majortype == MEDIATYPE_Video && nonMjpgSubtypes.size() < 6) {
+          std::string tag;
+          const uint32_t fcc = mt->subtype.Data1;
+          char c0 = static_cast<char>(fcc & 0xFFu);
+          char c1 = static_cast<char>((fcc >> 8) & 0xFFu);
+          char c2 = static_cast<char>((fcc >> 16) & 0xFFu);
+          char c3 = static_cast<char>((fcc >> 24) & 0xFFu);
+          const auto isPr = [](char c) { return c >= 32 && c <= 126; };
+          if (isPr(c0) && isPr(c1) && isPr(c2) && isPr(c3)) {
+            tag = std::string{c0, c1, c2, c3};
+          } else {
+            std::ostringstream g;
+            g << "0x" << std::hex << std::uppercase << fcc;
+            tag = g.str();
+          }
+          if (std::find(nonMjpgSubtypes.begin(), nonMjpgSubtypes.end(), tag) ==
+              nonMjpgSubtypes.end()) {
+            nonMjpgSubtypes.push_back(std::move(tag));
+          }
+        }
+        continue;
+      }
       const bool dup = std::any_of(modes->begin(), modes->end(), [&](const NativeDirectShowMode &m) {
         return m.width == mode.width && m.height == mode.height && m.fps == mode.fps;
       });
@@ -276,7 +299,14 @@ void probeDeviceMjpgModes(IMoniker *moniker, std::vector<NativeDirectShowMode> *
       return a.fps > b.fps;
     });
     if (modes->empty() && probeError) {
-      *probeError = "no MJPG modes among " + std::to_string(count) + " stream caps";
+      std::string subList;
+      for (size_t k = 0; k < nonMjpgSubtypes.size(); ++k) {
+        if (k > 0) subList += ',';
+        subList += nonMjpgSubtypes[k];
+      }
+      *probeError = "no MJPG modes among " + std::to_string(count) +
+                    " stream caps" +
+                    (subList.empty() ? std::string() : (" (subtypes=" + subList + ")"));
     }
   } catch (const std::exception &ex) {
     if (probeError) *probeError = std::string("exception: ") + ex.what();

@@ -31,10 +31,19 @@ foreach ($f in @("et_cap_qt.exe", "onnx_gpu_smoke.exe", "dshow_native_smoke.exe"
   if (Test-Path $src) { Copy-Item $src (Join-Path $AppDir $f) -Force }
 }
 
-# Copy Pro V1 model and configs
+# Copy Pro V1 & 3-USB Lite models and configs
 Copy-Item (Join-Path $BinDir "assets\xdc_pro_lraspp.onnx") "$AppDir\assets\xdc_pro_lraspp.onnx" -Force
+if (Test-Path (Join-Path $BinDir "assets\xdc_lite_lraspp.onnx")) {
+  Copy-Item (Join-Path $BinDir "assets\xdc_lite_lraspp.onnx") "$AppDir\assets\xdc_lite_lraspp.onnx" -Force
+}
+if (Test-Path (Join-Path $BinDir "assets\xdc_lite_eye_fisheye_calibration.yaml")) {
+  Copy-Item (Join-Path $BinDir "assets\xdc_lite_eye_fisheye_calibration.yaml") "$AppDir\assets\xdc_lite_eye_fisheye_calibration.yaml" -Force
+}
 Copy-Item (Join-Path $BinDir "config\*") "$AppDir\config\" -Force
 Copy-Item (Join-Path $RepoRoot "scripts\analyze_session_quality.py") "$OutputDir\tools\analyze_session_quality.py" -Force
+if (Test-Path (Join-Path $RepoRoot "scripts\unpack_xdc.py")) {
+  Copy-Item (Join-Path $RepoRoot "scripts\unpack_xdc.py") "$OutputDir\tools\unpack_xdc.py" -Force
+}
 foreach ($notice in @("THIRD_PARTY_NOTICES.md")) {
   $p = Join-Path $RepoRoot $notice
   if (Test-Path $p) { Copy-Item $p (Join-Path $OutputDir $notice) -Force }
@@ -203,9 +212,9 @@ $readmeLines = @(
   '',
   '二、快速开始',
   '1. 插上 Pro V1 眼动仪 USB，双击桌面【XDCLAB Eye Tracking Pro V1】即可自动检测并连接。',
-  '2. 点击【校准】按钮：多显示器环境下各屏幕左上角会显示编号标识，选好屏幕后进入 16 点（4×4 随机顺序）校准。',
-  '3. 校准（*-c）与录制（*-r）停录后均在后台低优先级打包为单文件 .xdc，不阻塞立即开始下一次录制；打包完成后自动清理临时 raw/ 目录。',
-  '4. 点击右侧【设置】图标可开关“免校准直录（原始模式）”。'
+  '2. 点击【校准】按钮：输入被试编号，多显示器环境下各屏幕左上角会显示编号标识，选好屏幕后进入 16 点（4×4 随机顺序）校准。',
+  '3. 校准完成后直接点击右上角录制即可开始正式采集；停录后后台低优先级打包为单个 .xdc（内含数据与质量报告，命名如 Pro20261205172030001.xdc），自动清理临时文件，不阻塞下一次录制。',
+  '4. 点击右侧【设置】图标可自定义注视点颜色及开关“免校准直录（原始模式）”；遇到相机或运行异常可在右下角【i（软件信息）】点击“反馈问题”一键打包诊断日志。'
 )
 [System.IO.File]::WriteAllText((Join-Path $OutputDir "使用说明.txt"), (($readmeLines -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
 

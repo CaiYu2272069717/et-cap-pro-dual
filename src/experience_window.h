@@ -99,6 +99,9 @@ public:
   [[nodiscard]] std::uint64_t gazeTrailGenerationForTest() const;
   [[nodiscard]] int gazeTrailDurationMsForTest() const;
   [[nodiscard]] int gazeTrailPeakAlphaForTest() const;
+  [[nodiscard]] QColor gazeColorForTest() const;
+  void setGazeColorForTest(const QColor &color);
+  [[nodiscard]] QRectF gazeColorSwatchRectForTest(int index) const;
   [[nodiscard]] bool infoModelSelectionVisibleForTest() const;
   [[nodiscard]] int infoPanelTopForTest() const;
   [[nodiscard]] int infoPanelHeightForTest() const;

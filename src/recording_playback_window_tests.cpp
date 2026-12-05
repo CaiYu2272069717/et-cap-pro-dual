@@ -463,6 +463,7 @@ void testMappedGazeSurvivesAnUnjoinableNearEyeRow() {
             "gallery recording fixture must be saved");
   }
   etcap::RecordingPlaybackWindow window;
+  window.setGazeColor(QColor("#ee2631"));
   window.resize(1152, 700);
   QString error;
   require(window.openRecording(archivePath, &error), "fixture must open for mapped gaze test");
@@ -476,8 +477,8 @@ void testMappedGazeSurvivesAnUnjoinableNearEyeRow() {
   QCoreApplication::processEvents();
 
   const QImage rendered = window.grab().toImage();
-  require(containsRedGazeMarkerPixel(rendered, QRect(545, 153, 62, 62)),
-          "mapped gaze from an unjoinable near-eye row must remain visible as a red marker");
+  require(containsRedGazeMarkerPixel(rendered, QRect(480, 90, 190, 190)),
+          "mapped gaze from an unjoinable near-eye row must remain visible as a colored gaze ring");
   saveGalleryScreenshot(&window,
                         QStringLiteral("05_playback_recording_red_gaze.png"));
   window.close();

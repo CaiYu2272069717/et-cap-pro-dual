@@ -2,6 +2,7 @@
 
 #include <QtCore/QRectF>
 #include <QtCore/QString>
+#include <QtGui/QColor>
 #include <QtWidgets/QWidget>
 
 #include <cstdint>
@@ -34,6 +35,7 @@ public:
                                         OpenCompletion completion = {});
 
   void setExitRequestedHandler(std::function<void()> handler);
+  void setGazeColor(const QColor &color);
   void pause();
   void cancelPendingOpen();
   [[nodiscard]] bool embeddedForTest() const noexcept;

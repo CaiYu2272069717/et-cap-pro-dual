@@ -454,11 +454,11 @@ void testCalibrationAndRecordingPathsAreSiblings() {
           "a new calibration must not create a wrapper directory");
 
   const auto sanitized = etcap::makeUniqueSessionOutputPath(
-      root, QStringLiteral("pro-v1"), timestamp, etcap::SessionOutputKind::Recording,
+      root, QStringLiteral("Pro"), timestamp, etcap::SessionOutputKind::Recording,
       QStringLiteral(" 00-7 "));
-  require(sanitized == root / L"prov120260728120000007" &&
+  require(sanitized == root / L"Pro20260728120000007" &&
               std::filesystem::is_directory(sanitized),
-          "device prefix and subject id must strip hyphens and whitespace");
+          "device prefix and subject id must strip hyphens and whitespace while preserving Pro prefix");
 }
 
 } // namespace

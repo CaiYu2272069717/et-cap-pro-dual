@@ -203,7 +203,7 @@ int main(int argc, char **argv) {
   app.setOrganizationDomain(QStringLiteral("xdclab.com"));
   app.setWindowIcon(loadApplicationIcon());
 
-  const QString appVersionText = QStringLiteral("XDCLAB Eye Tracking Pro V1 特供版");
+  const QString appVersionText = QStringLiteral("XDCLAB Eye Tracking Pro (Special Edition)");
   etcap::AppLoggerOptions loggerOptions;
   loggerOptions.appVersion = appVersionText;
   loggerOptions.installQtMessageHandler = true;
@@ -473,10 +473,11 @@ int main(int argc, char **argv) {
                           std::move(licenseGuard));
   windowForEndpoint = &window;
 
-  // Pro V1 Special Edition: always lock to Pro V1; keep optional smoke-test exit timer.
+  // Support auto-detection of Pro V1 and 3-USB Lite; optional --kit override & smoke-test timer.
   const QStringList args = app.arguments();
   int autoExitMs = 0;
   QString summaryFile;
+  QString kitArg;
   for (int i = 1; i < args.size(); ++i) {
     const QString &a = args.at(i);
     if (a.startsWith(QStringLiteral("--auto-exit-ms="))) {
@@ -487,9 +488,19 @@ int main(int argc, char **argv) {
       summaryFile = a.mid(QStringLiteral("--runtime-summary-file=").size()).trimmed();
     } else if (a == QStringLiteral("--runtime-summary-file") && i + 1 < args.size()) {
       summaryFile = args.at(++i).trimmed();
+    } else if (a.startsWith(QStringLiteral("--kit="))) {
+      kitArg = a.mid(QStringLiteral("--kit=").size()).trimmed().toLower();
+    } else if (a == QStringLiteral("--kit") && i + 1 < args.size()) {
+      kitArg = args.at(++i).trimmed().toLower();
     }
   }
-  window.selectHardwareKit(etcap::HardwareKit::ProV1, false);
+  if (kitArg == QStringLiteral("prov1") || kitArg == QStringLiteral("pro")) {
+    window.selectHardwareKit(etcap::HardwareKit::ProV1, false);
+  } else if (kitArg == QStringLiteral("lite") || kitArg == QStringLiteral("lite30")) {
+    window.selectHardwareKit(etcap::HardwareKit::ThreeUsbLite, false);
+  } else if (kitArg == QStringLiteral("lite120")) {
+    window.selectHardwareKit(etcap::HardwareKit::ThreeUsbLite, true);
+  }
 
   if (args.contains(QStringLiteral("--allow-raw-record"))) {
     window.setRawRecordingAllowed(true);

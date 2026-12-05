@@ -379,6 +379,9 @@ if(Qt6_FOUND AND OpenCV_FOUND)
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/xdc_pro_lraspp.onnx"
             "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/assets/xdc_pro_lraspp.onnx"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/xdc_lite_lraspp.onnx"
+            "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/assets/xdc_lite_lraspp.onnx"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/xdc_lite_eye_fisheye_calibration.yaml"
             "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/assets/xdc_lite_eye_fisheye_calibration.yaml"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different

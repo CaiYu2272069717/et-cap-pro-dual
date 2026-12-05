@@ -11,6 +11,7 @@
 #include "near_eye_stability_history.h"
 #include "recording_sequence_policy.h"
 
+#include <QtCore/QDir>
 #include <QtCore/QElapsedTimer>
 #include <QtGui/QImage>
 #include <QtGui/QPainter>
@@ -143,31 +144,75 @@ void testOrganicHeatmapKeepsCurrentCenterDeepest() {
   painter.setPen(Qt::NoPen);
   painter.setBrush(Qt::NoBrush);
 
+  const QString previewDir = qEnvironmentVariable("ETCAP_GAZE_PREVIEW_DIR").trimmed();
+  if (!previewDir.isEmpty()) {
+    QDir().mkpath(previewDir);
+    // 1. Diagonal sweeping lime-yellow bubble on black (compare against reference Image 1)
+    {
+      QImage canvas(420, 320, QImage::Format_ARGB32);
+      canvas.fill(QColor(4, 4, 5));
+      QPainter p(&canvas);
+      const std::vector<QPointF> sweep = {
+          QPointF(145.0, 255.0), QPointF(162.0, 228.0), QPointF(180.0, 200.0),
+          QPointF(198.0, 174.0), QPointF(214.0, 150.0), QPointF(228.0, 128.0)};
+      etcap::drawMappedOrganicGazeHeatmap(
+          p, QRectF(0, 0, 420, 320), QRectF(0, 0, 420, 320), QSize(420, 320),
+          sweep, 101, nullptr, sweep.back(), 1.0, QColor(212, 225, 55));
+      canvas.save(QDir(previewDir).filePath(QStringLiteral("preview_moving_lime.png")));
+    }
+    // 2. Stationary delicate white ring on dark textured background (compare against reference Image 2)
+    {
+      QImage canvas(420, 320, QImage::Format_ARGB32);
+      canvas.fill(QColor(48, 52, 46));
+      QPainter p(&canvas);
+      const std::vector<QPointF> rest = {QPointF(210.0, 160.0)};
+      etcap::drawMappedOrganicGazeHeatmap(
+          p, QRectF(0, 0, 420, 320), QRectF(0, 0, 420, 320), QSize(420, 320),
+          rest, 102, nullptr, rest.back(), 1.0, etcap::defaultOrganicGazeColor());
+      canvas.save(QDir(previewDir).filePath(QStringLiteral("preview_rest_white.png")));
+    }
+  }
+
   etcap::OrganicGazeHeatmapCache cache;
   const std::vector<QPointF> points = {
       QPointF(80.0, 100.0), QPointF(120.0, 100.0),
       QPointF(160.0, 100.0)};
+  const QColor limeYellow(212, 225, 55);
   etcap::drawMappedOrganicGazeHeatmap(
       painter, QRectF(0.0, 0.0, 320.0, 200.0),
-      QRectF(0.0, 0.0, 320.0, 200.0), image.size(), points, 7, &cache);
+      QRectF(0.0, 0.0, 320.0, 200.0), image.size(), points, 7, &cache,
+      std::nullopt, 1.0, limeYellow);
 
-  const QColor historical = image.pixelColor(80, 100);
-  const QColor fusedTrail = image.pixelColor(120, 100);
-  const QColor current = image.pixelColor(160, 100);
+  const QColor center = image.pixelColor(160, 100);
   const QColor outside = image.pixelColor(0, 0);
-  require(current.alpha() >= 200 &&
-              current.alpha() > historical.alpha() + 40 &&
-              current.red() > 220 && current.green() < 70 &&
-              current.blue() < 80,
-          "the current filtered gaze center must be the deepest red");
-  require(historical.alpha() >= 45 &&
-              fusedTrail.alpha() >= historical.alpha(),
-          "older samples must remain as a lighter fused red heat trail");
+  int ringPeakAlpha = 0;
+  QColor ringPeakColor;
+  for (int x = 175; x <= 235; ++x) {
+    const QColor px = image.pixelColor(x, 100);
+    if (px.alpha() > ringPeakAlpha) {
+      ringPeakAlpha = px.alpha();
+      ringPeakColor = px;
+    }
+  }
+  int tailMaxAlpha = 0;
+  for (int x = 35; x <= 75; ++x) {
+    for (int y = 75; y <= 125; ++y) {
+      tailMaxAlpha = std::max(tailMaxAlpha, image.pixelColor(x, y).alpha());
+    }
+  }
+  require(center.alpha() <= 35,
+          "transparent hollow gaze ring must keep the current gaze center clear");
+  require(ringPeakAlpha >= 140 &&
+              ringPeakColor.red() > 190 && ringPeakColor.green() > 200 &&
+              ringPeakColor.blue() < 165,
+          "head contour must render a bright luminous ring in the configured custom color");
+  require(tailMaxAlpha >= 30 && tailMaxAlpha < ringPeakAlpha,
+          "older motion samples must remain as a softer ecological glow trail");
   require(outside.alpha() == 0,
-          "organic heatmap rendering must stay within its local effect bounds");
+          "organic gaze ring rendering must stay within its local effect bounds");
   require(painter.pen().style() == Qt::NoPen &&
               painter.brush().style() == Qt::NoBrush,
-          "organic heatmap drawing must preserve caller painter state");
+          "organic gaze ring drawing must preserve caller painter state");
 
   QImage cachedImage(image.size(), QImage::Format_ARGB32);
   cachedImage.fill(Qt::transparent);
@@ -175,16 +220,22 @@ void testOrganicHeatmapKeepsCurrentCenterDeepest() {
   etcap::drawMappedOrganicGazeHeatmap(
       cachedPainter, QRectF(0.0, 0.0, 320.0, 200.0),
       QRectF(0.0, 0.0, 320.0, 200.0), cachedImage.size(), points, 7,
-      &cache);
+      &cache, std::nullopt, 1.0, limeYellow);
   require(cache.buildCount() == 1 &&
-              cachedImage.pixelColor(160, 100) == current,
-          "an unchanged trail and layout must reuse the rendered heatmap");
+              cachedImage.pixelColor(195, 100) == image.pixelColor(195, 100),
+          "an unchanged trail, layout, and color must reuse the rendered overlay");
   etcap::drawMappedOrganicGazeHeatmap(
       cachedPainter, QRectF(0.0, 0.0, 320.0, 200.0),
       QRectF(0.0, 0.0, 320.0, 200.0), cachedImage.size(), points, 8,
-      &cache);
+      &cache, std::nullopt, 1.0, limeYellow);
   require(cache.buildCount() == 2,
-          "a new gaze observation must invalidate the rendered heatmap cache");
+          "a new gaze observation must invalidate the rendered overlay cache");
+  etcap::drawMappedOrganicGazeHeatmap(
+      cachedPainter, QRectF(0.0, 0.0, 320.0, 200.0),
+      QRectF(0.0, 0.0, 320.0, 200.0), cachedImage.size(), points, 8,
+      &cache, std::nullopt, 1.0, QColor(42, 230, 247));
+  require(cache.buildCount() == 3,
+          "changing the gaze ring color must invalidate the rendered overlay cache");
 }
 
 void testOrganicHeatmapWorstCaseFitsFrameBudget() {
@@ -613,14 +664,26 @@ void testAutomaticHardwareKitSelection() {
   require(detect({}) == HardwareKit::Unknown && detect({webcam}) == HardwareKit::Unknown,
           "do not connect when no supported glasses are detected");
   require(detect({v2Scene, v2Left, v2Right}) == HardwareKit::Unknown,
-          "Pro V1 Special Edition must ignore Pro V2 cameras");
-  require(detect({liteScene, liteEye1, liteEye2}) == HardwareKit::Unknown,
-          "Pro V1 Special Edition must ignore 3-USB Lite cameras");
+          "Pro V1 + Lite edition must ignore Pro V2 cameras");
+  require(detect({liteScene, liteEye1, liteEye2}, HardwareKit::Unknown, true) ==
+              HardwareKit::ThreeUsbLite,
+          "3-USB Lite binocular kit must be auto-detected when complete");
+  require(detect({liteScene, liteEye1}, HardwareKit::Unknown, true) == HardwareKit::Unknown &&
+              detect({liteScene, liteEye1}, HardwareKit::Unknown, false) ==
+                  HardwareKit::ThreeUsbLite,
+          "3-USB Lite binocular mode requires 2 eye cameras while monocular accepts 1");
+  const etcap::CameraDeviceInfo liteEye1Upper{"", "same", 0x0C45, 0x6366, 1, 7, "LITE-EYE-1"};
+  require(detect({liteScene, liteEye1, liteEye1Upper}, HardwareKit::Unknown, true) ==
+              HardwareKit::Unknown,
+          "case-variant duplicate DirectShow path must not count as a second Lite eye");
   require(detect({v1Scene}) == HardwareKit::Unknown && detect({v1Eye}) == HardwareKit::Unknown,
           "Pro V1 requires both scene (0EDC:2B10) and right eye (0BDE:8076)");
-  require(detect({v1Eye, v1Scene, v2Scene, v2Left, v2Right, liteScene, liteEye1, liteEye2}) ==
-              HardwareKit::ProV1,
-          "Pro V1 Special Edition must always select Pro V1 when present");
+  require(detect({v1Eye, v1Scene, v2Scene, v2Left, v2Right, liteScene, liteEye1, liteEye2},
+                 HardwareKit::Unknown, true) == HardwareKit::ProV1,
+          "Pro V1 takes priority over 3-USB Lite when both are present");
+  require(detect({v1Eye, v1Scene, liteScene, liteEye1, liteEye2},
+                 HardwareKit::ThreeUsbLite, true) == HardwareKit::ThreeUsbLite,
+          "an already connected 3-USB Lite kit must stay sticky when Pro V1 is plugged in");
 
   // Capability-based Scene matching for alternate Pro V1 scene camera batches (different VID/PID/FriendlyName):
   etcap::CameraDeviceInfo altBatchScene{"HD 1080P Webcam Module B", "", 0x1A2B, 0x3C4D, 1, 10, "alt-scene-path"};

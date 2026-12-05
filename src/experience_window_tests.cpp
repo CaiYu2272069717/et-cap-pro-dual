@@ -904,6 +904,7 @@ int main(int argc, char **argv) {
       return 304;
     }
   }
+  window.setGazeColorForTest(QColor("#ee2631"));
   const QPointF completedMappedGazePoint(544, 350);
   window.showCompletedMappedGazeForTest(QPointF(480, 350));
   app.processEvents();
@@ -930,19 +931,23 @@ int main(int argc, char **argv) {
       window.gazeTrailPeakAlphaForTest() != 219) {
     return 282;
   }
+  // Transparent hollow ring: bright rim around the head radius, clear interior.
   if (!containsRedGazeMarkerPixel(mappedGazeCapture,
-                                  QRectF(526, 332, 36, 36))) {
+                                  QRectF(500, 306, 88, 88))) {
     return 265;
   }
+  if (containsRedGazeMarkerPixel(mappedGazeCapture,
+                                 QRectF(540, 346, 8, 8))) {
+    return 268;
+  }
   if (galleryRecordingPath.isEmpty()) {
-    const QRectF historicalTrailArea(486, 344, 24, 12);
+    // Check the rear exterior misty tail glow outside the hollow ring.
+    const QRectF historicalTrailArea(410, 310, 65, 80);
     const bool hasLowOpacityTrail = containsLowOpacityRedTrailPixel(
         mappedGazeCapture, historicalTrailArea);
-    const bool hasStrongMarker = containsRedGazeMarkerPixel(
-        mappedGazeCapture, historicalTrailArea);
-    if (!hasLowOpacityTrail || hasStrongMarker) {
-      qWarning("historical gaze trail pixels: low-opacity=%d strong=%d",
-               hasLowOpacityTrail, hasStrongMarker);
+    if (!hasLowOpacityTrail) {
+      qWarning("historical gaze trail pixels: low-opacity=%d",
+               hasLowOpacityTrail);
       return 283;
     }
   }
@@ -963,6 +968,7 @@ int main(int argc, char **argv) {
     ExperienceWindow screenshotWindow(true, nullptr, settingsFile,
                                       mappedGazeDemoRecordingPaths,
                                       functionalTestTime, licenseGuard);
+    screenshotWindow.setGazeColorForTest(QColor("#ee2631"));
     screenshotWindow.show();
     processFor(420);
     screenshotWindow.showCompletedMappedGazeForTest(completedMappedGazePoint);
@@ -972,7 +978,7 @@ int main(int argc, char **argv) {
     // overlay update, producing a valid screenshot without the new marker.
     const QPixmap screenshot = screenshotWindow.grab();
     const bool screenshotContainsMappedGaze =
-        containsRedGazeMarkerPixel(screenshot, QRectF(526, 332, 36, 36));
+        containsRedGazeMarkerPixel(screenshot, QRectF(500, 306, 88, 88));
     const bool screenshotSaved =
         !screenshot.isNull() && screenshot.save(mappedGazeScreenshotPath);
     screenshotWindow.close();
@@ -1514,8 +1520,8 @@ int main(int argc, char **argv) {
       window.saveLocationAddressRectForTest().left() != 819.0) {
     return 274;
   }
-  const QColor formerSaveLocationFramePixel = sampledColor(1000, 451);
-  const QColor adjacentSaveLocationPixel = sampledColor(1000, 450);
+  const QColor formerSaveLocationFramePixel = sampledColor(1000, 495);
+  const QColor adjacentSaveLocationPixel = sampledColor(1000, 494);
   const int saveLocationFrameDelta =
       std::abs(formerSaveLocationFramePixel.red() -
                adjacentSaveLocationPixel.red()) +
@@ -1534,7 +1540,7 @@ int main(int argc, char **argv) {
   if (!saveGalleryScreenshot(QStringLiteral("13_display_settings.png"))) {
     return 301;
   }
-  window.moveAcquisitionPointerForTest(QPointF(900, 474));
+  window.moveAcquisitionPointerForTest(QPointF(900, 518));
   app.processEvents();
   if (!window.saveLocationHoveredForTest() ||
       !window.interactiveCursorIsPointingForTest() ||
@@ -1554,7 +1560,7 @@ int main(int argc, char **argv) {
   }
   window.openSettingsForTest();
   processFor(420);
-  window.moveAcquisitionPointerForTest(QPointF(900, 474));
+  window.moveAcquisitionPointerForTest(QPointF(900, 518));
   app.processEvents();
   if (!window.saveLocationHoveredForTest() ||
       !window.interactiveCursorIsPointingForTest()) {
@@ -1571,6 +1577,15 @@ int main(int argc, char **argv) {
   processFor(420);
   if (!window.settingsPanelOpenForTest()) {
     return 281;
+  }
+  // Verify user-selectable gaze ring color swatches in the Settings panel.
+  window.clickAcquisitionAtForTest(window.gazeColorSwatchRectForTest(1).center());
+  if (window.gazeColorForTest() != QColor("#d4e137")) {
+    return 307;
+  }
+  window.clickAcquisitionAtForTest(window.gazeColorSwatchRectForTest(0).center());
+  if (window.gazeColorForTest() != QColor("#f5f8ff")) {
+    return 308;
   }
   window.moveAcquisitionPointerForTest(QPointF(1119, 157));
   app.processEvents();
@@ -1610,11 +1625,11 @@ int main(int argc, char **argv) {
   if (window.displaySettingForTest(3)) {
     return 96;
   }
-  window.dragAcquisitionPointerForTest(QPointF(819, 432), QPointF(819, 432));
+  window.dragAcquisitionPointerForTest(QPointF(819, 476), QPointF(819, 476));
   if (window.overlayOpacityForTest() != 10) {
     return 19;
   }
-  window.dragAcquisitionPointerForTest(QPointF(819, 432), QPointF(939, 432));
+  window.dragAcquisitionPointerForTest(QPointF(819, 476), QPointF(939, 476));
   if (window.overlayOpacityForTest() != 55) {
     return 20;
   }

@@ -201,15 +201,49 @@ inline const CameraDeviceInfo *selectBestProV1SceneDevice(
   return nullptr;
 }
 
-// Pro V1 Special Edition: strictly detect and auto-connect ONLY Pro V1.
-// Matches Pro V1 eye (0BDE:8076) + best scene camera (exact 0EDC:2B10 first, then MJPG capability fallback).
+// Auto-select connected hardware kit supporting Pro V1 and 3-USB Lite:
+//   Priority: Pro V1 (0BDE:8076 + scene) > 3-USB Lite (10BB:2B08 + 0C45:6366 eye(s)).
+//   Sticky: an already connected valid kit is never preempted by plugging another kit in.
 inline HardwareKit autoSelectHardwareKit(const std::vector<CameraDeviceInfo> &devices,
                                         HardwareKit connectedKit, bool binocular) {
-  (void)connectedKit;
-  (void)binocular;
-  const bool eyeReady = selectBestProV1EyeDevice(devices) != nullptr;
-  const bool sceneReady = selectBestProV1SceneDevice(devices) != nullptr;
-  return (eyeReady && sceneReady) ? HardwareKit::ProV1 : HardwareKit::Unknown;
+  const bool proV1Ready =
+      selectBestProV1EyeDevice(devices) != nullptr &&
+      selectBestProV1SceneDevice(devices) != nullptr;
+
+  bool liteScene = false;
+  int liteEyes = 0;
+  std::vector<std::string> seenLiteEyePaths;
+  for (const CameraDeviceInfo &device : devices) {
+    if (device.vid == kLiteSceneCameraVid && device.pid == kLiteSceneCameraPid) {
+      liteScene = true;
+    } else if (device.vid == kLiteEyeCameraVid && device.pid == kLiteEyeCameraPid) {
+      if (!device.dshowDevicePath.empty()) {
+        const std::string canon = canonicalDirectShowDevicePath(device.dshowDevicePath);
+        if (std::find(seenLiteEyePaths.begin(), seenLiteEyePaths.end(), canon) !=
+            seenLiteEyePaths.end()) {
+          continue;
+        }
+        seenLiteEyePaths.push_back(canon);
+      }
+      ++liteEyes;
+    }
+  }
+  const int requiredLiteEyes = binocular ? 2 : 1;
+  const bool liteReady = liteScene && liteEyes >= requiredLiteEyes;
+
+  if (connectedKit == HardwareKit::ProV1 && proV1Ready) {
+    return HardwareKit::ProV1;
+  }
+  if (connectedKit == HardwareKit::ThreeUsbLite && liteReady) {
+    return HardwareKit::ThreeUsbLite;
+  }
+  if (proV1Ready) {
+    return HardwareKit::ProV1;
+  }
+  if (liteReady) {
+    return HardwareKit::ThreeUsbLite;
+  }
+  return HardwareKit::Unknown;
 }
 
 inline int automaticEyeCameraMatchIndex(bool rightEye, bool channelsSwapped = false) {
@@ -261,9 +295,11 @@ inline bool cameraDeviceMatchesSpec(const CameraDeviceInfo &device, const Camera
 
 inline const CameraDeviceInfo *cameraDeviceForSpec(const std::vector<CameraDeviceInfo> &devices,
                                                     const CameraSpec &spec) {
-  // When Scene is in automatic mode (no pinned devicePath/bus/address), use the 3-tier
+  // When Scene is in automatic Pro V1 mode (no pinned devicePath/bus/address), use the 3-tier
   // capability-aware Pro V1 scene matcher so different batches/friendly names connect seamlessly.
-  if (spec.label == "Scene" && spec.dshowDevicePath.empty() &&
+  if (spec.label == "Scene" &&
+      (spec.hardwareKit == HardwareKit::ProV1 || spec.hardwareKit == HardwareKit::Unknown) &&
+      spec.dshowDevicePath.empty() &&
       spec.bus == 0 && spec.address == 0 && spec.serial.empty()) {
     if (const CameraDeviceInfo *bestScene = selectBestProV1SceneDevice(devices)) {
       return bestScene;

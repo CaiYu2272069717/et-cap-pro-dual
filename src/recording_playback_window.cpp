@@ -204,6 +204,7 @@ public:
   PlaybackFrame frame;
   OrganicGazeTrail gazeTrail;
   OrganicGazeHeatmapCache gazeHeatmapCache;
+  QColor gazeColor = defaultOrganicGazeColor();
   QTimer timer;
   QElapsedTimer elapsed;
   struct DisplayEyeCache {
@@ -701,6 +702,16 @@ void RecordingPlaybackWindow::setExitRequestedHandler(
   impl_->exitRequestedHandler = std::move(handler);
 }
 
+void RecordingPlaybackWindow::setGazeColor(const QColor &color) {
+  const QColor resolved = color.isValid() ? color : defaultOrganicGazeColor();
+  if (impl_->gazeColor == resolved) {
+    return;
+  }
+  impl_->gazeColor = resolved;
+  impl_->gazeHeatmapCache.clear();
+  update();
+}
+
 void RecordingPlaybackWindow::pause() {
   impl_->stopPlayback();
   update();
@@ -794,7 +805,8 @@ void RecordingPlaybackWindow::paintEvent(QPaintEvent *event) {
           impl_->gazeTrail.sourcePoints(),
           impl_->gazeTrail.generation(),
           &impl_->gazeHeatmapCache,
-          impl_->gazeTrail.currentRawPoint());
+          impl_->gazeTrail.currentRawPoint(),
+          1.0, impl_->gazeColor);
     }
   }
 

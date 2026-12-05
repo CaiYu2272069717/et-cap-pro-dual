@@ -5,7 +5,7 @@
   #define OutputDir "..\dist"
 #endif
 #ifndef OutputBase
-  #define OutputBase "XDCLAB-ProV1-Special-Setup-20261203"
+  #define OutputBase "XDCLAB-ProV1-Special-Setup-20261205"
 #endif
 #ifndef IconFile
   #define IconFile "..\resources\icons\app_icon.ico"
@@ -14,7 +14,7 @@
 [Setup]
 AppId={{3B9E7A42-9C14-4F82-B81D-7E3A54C91F02}
 AppName=XDCLAB Eye Tracking Pro V1
-AppVersion=1.0.20261203
+AppVersion=1.0.20261205
 AppPublisher=XDCLAB / ZJU Eye Tracking
 DefaultDirName={autopf}\XDCLAB Eye Tracking Pro V1
 DefaultGroupName=XDCLAB Eye Tracking Pro V1

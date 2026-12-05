@@ -73,6 +73,7 @@
 #include <QtCore/QMimeData>
 #include <QtSvg/QSvgRenderer>
 #include <QtWidgets/QApplication>
+#include <QtWidgets/QColorDialog>
 #include <QtWidgets/QComboBox>
 #include <QtWidgets/QDialog>
 #include <QtWidgets/QHBoxLayout>
@@ -202,6 +203,16 @@ constexpr std::array<int, 3> kDevicePanelSeparatorOffsets = {91, 130, 169};
 constexpr auto kSettingsOrganization = "XDCLAB";
 constexpr auto kSettingsApplication = "CAP";
 constexpr auto kDeveloperModeSetting = "developer/mode";
+constexpr auto kGazeColorSetting = "display/gazeColor";
+constexpr std::array<QRgb, 5> kGazeColorPresets = {
+    0xFFF5F8FFu, // Soft White (default)
+    0xFFD4E137u, // Warm Lime Yellow
+    0xFF2AE6F7u, // Cyan
+    0xFFEE2631u, // Brand Red
+    0xFF39D46Au, // Emerald Green
+};
+constexpr int kGazeColorCustomSwatchIndex = 5;
+constexpr int kGazeColorSwatchCount = 6;
 constexpr auto kBinocularModeSetting = "developer/binocularMode";
 constexpr bool kDefaultBinocularMode = true;
 constexpr auto kEyeChannelsSwappedSetting = "devices/eyeChannelsSwapped";
@@ -466,12 +477,23 @@ QString saveLocationSettingLabel() {
   return QStringLiteral("保存位置");
 }
 
+QString gazeColorSettingLabel() {
+  return QStringLiteral("注视点颜色");
+}
+
+QRectF gazeColorSwatchRect(int panelTop, int index) {
+  // 6 swatches (5 presets + 1 custom color button), right-aligned with 1059.
+  const qreal cx = 931.0 + index * 24.0;
+  const qreal cy = panelTop + 230.0;
+  return QRectF(cx - 9.0, cy - 9.0, 18.0, 18.0);
+}
+
 QRectF saveLocationLabelRect(int panelTop) {
-  return QRectF(819, panelTop + 319, 240, 15);
+  return QRectF(819, panelTop + 363, 240, 15);
 }
 
 QRectF saveLocationAddressRect(int panelTop) {
-  return QRectF(819, panelTop + 341, 240, 15);
+  return QRectF(819, panelTop + 385, 240, 15);
 }
 
 QString saveLocationAddressColorName(bool hovered) {
@@ -715,7 +737,7 @@ int panelTop(Panel panel) {
 
 int panelHeight(Panel panel) {
   switch (panel) {
-  case Panel::Settings: return 373;
+  case Panel::Settings: return 417;
   case Panel::Device: return 214;
   case Panel::Info: return 210;
   default: return 0;
@@ -1935,6 +1957,38 @@ public:
     return qRound(etcap::kOrganicGazeMaximumAlpha * 255.0);
   }
 
+  [[nodiscard]] QColor gazeColor() const {
+    return gazeColor_;
+  }
+
+  void setGazeColorChangedHandler(std::function<void(const QColor &)> handler) {
+    gazeColorChangedHandler_ = std::move(handler);
+  }
+
+  void setGazeColor(const QColor &color, bool persist = true) {
+    const QColor resolved =
+        color.isValid() ? color : etcap::defaultOrganicGazeColor();
+    if (gazeColor_ == resolved) {
+      return;
+    }
+    gazeColor_ = resolved;
+    mappedGazeHeatmapCache_.clear();
+    if (persist && !settingsPersistenceDisabledForTest_) {
+      applicationSettings()->setValue(QString::fromLatin1(kGazeColorSetting),
+                                      gazeColor_.name(QColor::HexRgb));
+    }
+    if (gazeColorChangedHandler_) {
+      gazeColorChangedHandler_(gazeColor_);
+    }
+    settingsFeedback_ = QStringLiteral("注视点颜色：%1")
+                            .arg(gazeColor_.name(QColor::HexRgb).toUpper());
+    update();
+  }
+
+  [[nodiscard]] QRectF gazeColorSwatchRectForTest(int index) const {
+    return gazeColorSwatchRect(panelTop(Panel::Settings), index);
+  }
+
   [[nodiscard]] int devicePanelSeparatorCountForTest() const {
     return static_cast<int>(kDevicePanelSeparatorOffsets.size());
   }
@@ -2543,6 +2597,9 @@ protected:
     const bool nextSaveLocationHovered =
         panel_ == Panel::Settings &&
         saveLocationRect(panelTop(Panel::Settings)).contains(point);
+    const bool nextGazeColorHovered =
+        panel_ == Panel::Settings &&
+        gazeColorSwatchAt(point, panelTop(Panel::Settings)) >= 0;
     const bool nextInfoFeedbackHovered =
         panel_ == Panel::Info &&
         infoFeedbackButtonRect(panelTop(Panel::Info)).contains(point);
@@ -2551,11 +2608,13 @@ protected:
         bannerFeedbackButtonRect().contains(point);
     if (next != hoveredAction_ || nextHoverValid != hoverValid_ ||
         nextSaveLocationHovered != saveLocationHovered_ ||
+        nextGazeColorHovered != gazeColorHovered_ ||
         nextInfoFeedbackHovered != infoFeedbackHovered_ ||
         nextBannerFeedbackHovered != bannerFeedbackHovered_) {
       hoveredAction_ = next;
       hoverValid_ = nextHoverValid;
       saveLocationHovered_ = nextSaveLocationHovered;
+      gazeColorHovered_ = nextGazeColorHovered;
       infoFeedbackHovered_ = nextInfoFeedbackHovered;
       bannerFeedbackHovered_ = nextBannerFeedbackHovered;
       refreshInteractiveCursor();
@@ -2575,6 +2634,7 @@ protected:
     hoveredAction_ = Action::Info;
     hoverValid_ = false;
     saveLocationHovered_ = false;
+    gazeColorHovered_ = false;
     infoFeedbackHovered_ = false;
     bannerFeedbackHovered_ = false;
     refreshInteractiveCursor();
@@ -2756,10 +2816,16 @@ private:
   void loadDeviceSettings() {
     const std::unique_ptr<QSettings> settings = applicationSettings();
     developerMode_ = settings->value(QString::fromLatin1(kDeveloperModeSetting), false).toBool();
-    // Pro V1 Special Edition is strictly monocular right-eye Pro V1.
-    preferredBinocularMode_ = false;
-    binocularMode_ = false;
-    eyeChannelsSwapped_ = false;
+    const QColor savedGazeColor(
+        settings->value(QString::fromLatin1(kGazeColorSetting)).toString());
+    gazeColor_ = savedGazeColor.isValid() ? savedGazeColor
+                                          : etcap::defaultOrganicGazeColor();
+    preferredBinocularMode_ =
+        settings->value(QString::fromLatin1(kBinocularModeSetting), kDefaultBinocularMode).toBool();
+    binocularMode_ = activeHardwareKit_ != etcap::HardwareKit::ProV1 && preferredBinocularMode_;
+    eyeChannelsSwapped_ =
+        settings->value(QString::fromLatin1(kEyeChannelsSwappedSetting),
+                        etcap::kLiteDefaultEyeChannelsSwapped).toBool();
     sceneCameraKey_ = settings->value(QString::fromLatin1(kSceneCameraSetting)).toString();
     sceneCameraProfileKey_ = settings->value(QString::fromLatin1(kSceneCameraProfileSetting)).toString();
     leftEyeCameraKey_.clear();
@@ -3244,8 +3310,22 @@ private:
       const QString discoverySig = sigParts.join(QLatin1Char('|'));
       if (manualRefresh || discoverySig != lastLoggedDiscoverySignature_) {
         lastLoggedDiscoverySignature_ = discoverySig;
+        int builtInSkipped = 0;
+        int liteEyeCount = 0;
+        bool hasLiteScene = false;
+        for (const auto &dev : cameraDevices_) {
+          if (etcap::isBuiltInOrVirtualCamera(dev)) {
+            ++builtInSkipped;
+          }
+          if (dev.vid == etcap::kLiteSceneCameraVid && dev.pid == etcap::kLiteSceneCameraPid) {
+            hasLiteScene = true;
+          }
+          if (dev.vid == etcap::kLiteEyeCameraVid && dev.pid == etcap::kLiteEyeCameraPid) {
+            ++liteEyeCount;
+          }
+        }
         qCInfo(kAppLog).noquote()
-            << QStringLiteral("Discovery match: total=%1, kit=%2 (pinned=%3), proV1Eye=%4, proV1Scene=%5")
+            << QStringLiteral("Discovery match: total=%1, kit=%2 (pinned=%3), proV1Eye=%4, proV1Scene=%5, liteScene=%6, liteEyes=%7, builtInFiltered=%8")
                    .arg(cameraDevices_.size())
                    .arg(QString::fromLatin1(etcap::hardwareKitName(kit)))
                    .arg(hardwareKitPinnedByUser_ ? 1 : 0)
@@ -3260,7 +3340,10 @@ private:
                                   .arg(matchedScene->vid, 4, 16, QLatin1Char('0'))
                                   .arg(matchedScene->pid, 4, 16, QLatin1Char('0'))
                                   .arg(QString::fromStdString(matchedScene->product))
-                            : QStringLiteral("NONE"));
+                            : QStringLiteral("NONE"))
+                   .arg(hasLiteScene ? 1 : 0)
+                   .arg(liteEyeCount)
+                   .arg(builtInSkipped);
       }
     }
     if (kit == etcap::HardwareKit::Unknown ||
@@ -3283,11 +3366,11 @@ private:
                             .arg(dev.pid, 4, 16, QLatin1Char('0'))
                             .toUpper());
         }
-        discoveryFeedback_ = QStringLiteral("已检测到 %1 路相机 (%2)，请插齐 Pro V1 前视与眼相机")
+        discoveryFeedback_ = QStringLiteral("已检测到 %1 路相机 (%2)，请插齐 Pro 或 Lite 眼镜的全部摄像头")
                                  .arg(cameraDevices_.size())
                                  .arg(ids.join(QStringLiteral(", ")));
       } else {
-        discoveryFeedback_ = QStringLiteral("等待设备连接，请插好 Pro V1 的所有摄像头");
+        discoveryFeedback_ = QStringLiteral("等待设备连接，请插好 Pro 或 Lite 眼镜的所有摄像头");
       }
       actionFeedback_ = discoveryFeedback_;
       return;
@@ -3602,15 +3685,18 @@ private:
   }
 
   void setHardwareKitConfiguration(etcap::HardwareKit kit, bool liteHighFps) {
-    (void)kit;
-    (void)liteHighFps;
-    // Pro V1 Special Edition exclusively runs Pro V1 monocular right-eye 240fps.
-    const bool changedKit = activeHardwareKit_ != etcap::HardwareKit::ProV1;
-    activeHardwareKit_ = etcap::HardwareKit::ProV1;
-    liteHighFps_ = false;
-    preferredBinocularMode_ = false;
-    binocularMode_ = false;
-    eyeChannelsSwapped_ = false;
+    // Support Pro V1 (monocular right-eye 240fps) and 3-USB Lite (binocular/monocular 30/120fps).
+    const etcap::HardwareKit normalizedKit =
+        kit == etcap::HardwareKit::ThreeUsbLite ? etcap::HardwareKit::ThreeUsbLite
+                                                : etcap::HardwareKit::ProV1;
+    const bool changedKit = activeHardwareKit_ != normalizedKit;
+    activeHardwareKit_ = normalizedKit;
+    liteHighFps_ = (normalizedKit == etcap::HardwareKit::ThreeUsbLite) && liteHighFps;
+    binocularMode_ =
+        (normalizedKit != etcap::HardwareKit::ProV1) && preferredBinocularMode_;
+    if (normalizedKit == etcap::HardwareKit::ProV1) {
+      eyeChannelsSwapped_ = false;
+    }
     sceneCameraKey_.clear();
     sceneCameraProfileKey_.clear();
     leftEyeCameraKey_.clear();
@@ -4083,7 +4169,8 @@ private:
     bool addedSeparator = false;
     const CameraSpec effectiveSpec = cameraSpecForRole(role);
     for (const etcap::CameraDeviceInfo &device : cameraDevices_) {
-      if (role == CameraRole::Scene && etcap::isProV1EyeCamera(device)) {
+      if (role == CameraRole::Scene &&
+          (etcap::isProV1EyeCamera(device) || etcap::isKnownOtherGlassesEyeCamera(device))) {
         continue;
       }
       if (!addedSeparator) {
@@ -4121,6 +4208,36 @@ private:
           selectCamera(role, key, profileKey);
         });
       }
+    }
+    if (role == CameraRole::Scene) {
+      menu->addSeparator();
+      QMenu *kitMenu = menu->addMenu(QStringLiteral("切换硬件套件 / 帧率档位"));
+      QAction *autoKit = kitMenu->addAction(QStringLiteral("自动识别（Pro > 3-USB Lite）"));
+      autoKit->setCheckable(true);
+      autoKit->setChecked(!hardwareKitPinnedByUser_);
+      connect(autoKit, &QAction::triggered, this, [this] {
+        selectHardwareKit(etcap::HardwareKit::Unknown, liteHighFps_);
+      });
+      QAction *proV1 = kitMenu->addAction(QStringLiteral("Pro（单右眼 240fps）"));
+      proV1->setCheckable(true);
+      proV1->setChecked(hardwareKitPinnedByUser_ && activeHardwareKit_ == etcap::HardwareKit::ProV1);
+      connect(proV1, &QAction::triggered, this, [this] {
+        selectHardwareKit(etcap::HardwareKit::ProV1, false);
+      });
+      QAction *lite30 = kitMenu->addAction(QStringLiteral("3-USB Lite（640×480 @ 30fps）"));
+      lite30->setCheckable(true);
+      lite30->setChecked(hardwareKitPinnedByUser_ &&
+                         activeHardwareKit_ == etcap::HardwareKit::ThreeUsbLite && !liteHighFps_);
+      connect(lite30, &QAction::triggered, this, [this] {
+        selectHardwareKit(etcap::HardwareKit::ThreeUsbLite, false);
+      });
+      QAction *lite120 = kitMenu->addAction(QStringLiteral("3-USB Lite（320×240 @ 120fps）"));
+      lite120->setCheckable(true);
+      lite120->setChecked(hardwareKitPinnedByUser_ &&
+                          activeHardwareKit_ == etcap::HardwareKit::ThreeUsbLite && liteHighFps_);
+      connect(lite120, &QAction::triggered, this, [this] {
+        selectHardwareKit(etcap::HardwareKit::ThreeUsbLite, true);
+      });
     }
     menu->popup(QCursor::pos());
   }
@@ -6170,7 +6287,8 @@ private:
     etcap::drawMappedOrganicGazeHeatmap(
         painter, imageRect, visibleViewport, sourceSize,
         mappedGazeTrail_.sourcePoints(), mappedGazeTrail_.generation(),
-        &mappedGazeHeatmapCache_, mappedGazeTrail_.currentRawPoint());
+        &mappedGazeHeatmapCache_, mappedGazeTrail_.currentRawPoint(),
+        1.0, gazeColor_);
   }
 
   void drawCameraCard(QPainter &painter) {
@@ -6659,22 +6777,41 @@ private:
     }
     painter.restore();
     // Order from top to bottom: 双目模式 -> 前视相机 -> 近眼相机（左） -> 近眼相机（右）
-    drawSettingsToggle(painter, top + 52, QStringLiteral("双目模式"), false, false);
+    const bool isProV1 = activeHardwareKit_ == etcap::HardwareKit::ProV1;
+    drawSettingsToggle(painter, top + 52, QStringLiteral("双目模式"),
+                       isProV1 ? false : binocularMode_, !isProV1);
     drawDeviceSelectionRow(painter, top + 91, QStringLiteral("前视相机"),
                            CameraRole::Scene);
-    setPainterFont(painter, 11, QFont::Normal, 0.2);
-    painter.setPen(color("#5b5b5f"));
-    painter.drawText(QRectF(819, top + 130, 115, 39),
-                     Qt::AlignLeft | Qt::AlignVCenter,
-                     QStringLiteral("近眼相机（左）"));
-    setPainterFont(painter, 9, QFont::Normal, 0.1);
-    painter.setPen(color("#66666b"));
-    painter.drawText(QRectF(934, top + 130, 115, 39),
-                     Qt::AlignRight | Qt::AlignVCenter,
-                     QStringLiteral("Pro V1 未配备"));
-    drawDeviceSelectionRow(painter, top + 169,
-                           QStringLiteral("近眼相机（右）"),
-                           CameraRole::LeftEye, false);
+    if (isProV1) {
+      setPainterFont(painter, 11, QFont::Normal, 0.2);
+      painter.setPen(color("#5b5b5f"));
+      painter.drawText(QRectF(819, top + 130, 115, 39),
+                       Qt::AlignLeft | Qt::AlignVCenter,
+                       QStringLiteral("近眼相机（左）"));
+      setPainterFont(painter, 9, QFont::Normal, 0.1);
+      painter.setPen(color("#66666b"));
+      painter.drawText(QRectF(934, top + 130, 115, 39),
+                       Qt::AlignRight | Qt::AlignVCenter,
+                       QStringLiteral("Pro 未配备"));
+      drawDeviceSelectionRow(painter, top + 169,
+                             QStringLiteral("近眼相机（右）"),
+                             CameraRole::LeftEye, false);
+    } else {
+      drawDeviceSelectionRow(painter, top + 130,
+                             QStringLiteral("近眼相机（左）"),
+                             CameraRole::LeftEye, false);
+      if (binocularMode_) {
+        drawDeviceSelectionRow(painter, top + 169,
+                               QStringLiteral("近眼相机（右）"),
+                               CameraRole::RightEye, false);
+      } else {
+        setPainterFont(painter, 10, QFont::Normal, 0.2);
+        painter.setPen(color("#66666b"));
+        painter.drawText(QRectF(819, top + 169, 240, 39),
+                         Qt::AlignLeft | Qt::AlignVCenter,
+                         QStringLiteral("开启双目模式后启用右近眼通道"));
+      }
+    }
   }
 
   void drawSettingsPanel(QPainter &painter, int top) {
@@ -6684,13 +6821,16 @@ private:
     }
     painter.setPen(QPen(QColor(255, 255, 255, 25), 1));
     painter.drawLine(QPointF(819, top + 209), QPointF(1059, top + 209));
-    drawSettingsSlider(painter, top + 218, eyeImageSizeSettingLabel(),
+    drawGazeColorRow(painter, top);
+    painter.setPen(QPen(QColor(255, 255, 255, 25), 1));
+    painter.drawLine(QPointF(819, top + 253), QPointF(1059, top + 253));
+    drawSettingsSlider(painter, top + 262, eyeImageSizeSettingLabel(),
                        QStringLiteral("%1%").arg(eyePreviewScalePercent_),
                        (eyePreviewScalePercent_ - kEyePreviewScaleMinPercent) /
                            static_cast<qreal>(kEyePreviewScaleMaxPercent - kEyePreviewScaleMinPercent));
     painter.setPen(QPen(QColor(255, 255, 255, 25), 1));
-    painter.drawLine(QPointF(819, top + 264), QPointF(1059, top + 264));
-    drawSettingsSlider(painter, top + 273,
+    painter.drawLine(QPointF(819, top + 308), QPointF(1059, top + 308));
+    drawSettingsSlider(painter, top + 317,
                        nearEyeDetectionOpacitySettingLabel(),
                        QStringLiteral("%1%").arg(overlayOpacity_), (overlayOpacity_ - 10) / 90.0);
     drawSettingsLabel(painter, saveLocationLabelRect(top),
@@ -6702,6 +6842,65 @@ private:
     painter.drawText(saveLocationAddressRect(top),
                      Qt::AlignLeft | Qt::AlignVCenter,
                      metrics.elidedText(outputRoot_, Qt::ElideMiddle, 235));
+  }
+
+  void drawGazeColorRow(QPainter &painter, int top) {
+    drawSettingsLabel(painter, QRectF(819, top + 210, 96, 40),
+                      gazeColorSettingLabel());
+    bool matchesPreset = false;
+    for (int i = 0; i < static_cast<int>(kGazeColorPresets.size()); ++i) {
+      if (gazeColor_.rgb() == kGazeColorPresets[static_cast<std::size_t>(i)]) {
+        matchesPreset = true;
+        break;
+      }
+    }
+    painter.save();
+    for (int i = 0; i < kGazeColorSwatchCount; ++i) {
+      const QRectF hit = gazeColorSwatchRect(top, i);
+      const QPointF center = hit.center();
+      const bool isCustom = (i == kGazeColorCustomSwatchIndex);
+      const QColor swatchColor =
+          isCustom ? (matchesPreset ? QColor(42, 42, 46) : gazeColor_)
+                   : QColor::fromRgb(kGazeColorPresets[static_cast<std::size_t>(i)]);
+      const bool selected =
+          isCustom ? !matchesPreset
+                   : (gazeColor_.rgb() == kGazeColorPresets[static_cast<std::size_t>(i)]);
+
+      if (selected) {
+        painter.setPen(QPen(QColor(255, 255, 255, 235), 1.5));
+        painter.setBrush(Qt::NoBrush);
+        painter.drawEllipse(center, 9.0, 9.0);
+      }
+
+      if (isCustom && matchesPreset) {
+        QConicalGradient ringGrad(center, 0.0);
+        ringGrad.setColorAt(0.00, QColor("#ee2631"));
+        ringGrad.setColorAt(0.25, QColor("#d4e137"));
+        ringGrad.setColorAt(0.50, QColor("#39d46a"));
+        ringGrad.setColorAt(0.75, QColor("#2ae6f7"));
+        ringGrad.setColorAt(1.00, QColor("#ee2631"));
+        painter.setPen(QPen(QBrush(ringGrad), 1.8));
+        painter.setBrush(QColor(28, 28, 31));
+        painter.drawEllipse(center, 6.5, 6.5);
+        painter.setPen(QPen(QColor(235, 235, 240), 1.2));
+        painter.drawLine(center - QPointF(2.8, 0.0), center + QPointF(2.8, 0.0));
+        painter.drawLine(center - QPointF(0.0, 2.8), center + QPointF(0.0, 2.8));
+      } else {
+        painter.setPen(QPen(QColor(255, 255, 255, 90), 1.0));
+        painter.setBrush(swatchColor);
+        painter.drawEllipse(center, 6.5, 6.5);
+      }
+    }
+    painter.restore();
+  }
+
+  [[nodiscard]] int gazeColorSwatchAt(const QPointF &point, int panelTop) const {
+    for (int i = 0; i < kGazeColorSwatchCount; ++i) {
+      if (gazeColorSwatchRect(panelTop, i).adjusted(-2, -2, 2, 2).contains(point)) {
+        return i;
+      }
+    }
+    return -1;
   }
 
   void drawSettingsSlider(QPainter &painter, int top, const QString &label, const QString &value, qreal ratio) {
@@ -6811,20 +7010,20 @@ private:
   }
 
   [[nodiscard]] QRectF overlaySliderHitRect(int panelTop) const {
-    return QRectF(811, panelTop + 286, 256, 24);
+    return QRectF(811, panelTop + 330, 256, 24);
   }
 
   [[nodiscard]] QRectF eyePreviewSizeSliderHitRect(int panelTop) const {
-    return QRectF(811, panelTop + 231, 256, 24);
+    return QRectF(811, panelTop + 275, 256, 24);
   }
 
   [[nodiscard]] QRectF saveLocationRect(int panelTop) const {
-    return QRectF(819, panelTop + 316, 240, 45);
+    return QRectF(819, panelTop + 360, 240, 45);
   }
 
   void refreshInteractiveCursor() {
-    setCursor(hoverValid_ || saveLocationHovered_ || infoFeedbackHovered_ ||
-                      bannerFeedbackHovered_
+    setCursor(hoverValid_ || saveLocationHovered_ || gazeColorHovered_ ||
+                      infoFeedbackHovered_ || bannerFeedbackHovered_
                   ? Qt::PointingHandCursor
                   : Qt::ArrowCursor);
   }
@@ -6855,6 +7054,23 @@ private:
       const int settingIndex = settingsToggleAt(point, top);
       if (settingIndex >= 0) {
         setDisplaySetting(settingIndex, !displaySetting(settingIndex));
+        refreshStatus();
+        update();
+        return true;
+      }
+      const int swatchIndex = gazeColorSwatchAt(point, top);
+      if (swatchIndex >= 0) {
+        if (swatchIndex < static_cast<int>(kGazeColorPresets.size())) {
+          setGazeColor(QColor::fromRgb(
+              kGazeColorPresets[static_cast<std::size_t>(swatchIndex)]));
+        } else {
+          const QColor picked = QColorDialog::getColor(
+              gazeColor_, this, QStringLiteral("选择注视点颜色"),
+              QColorDialog::DontUseNativeDialog);
+          if (picked.isValid()) {
+            setGazeColor(picked);
+          }
+        }
         refreshStatus();
         update();
         return true;
@@ -7147,56 +7363,162 @@ private:
   }
 
   [[nodiscard]] bool promptSubjectIdDialog() {
-    QDialog dialog(this);
-    dialog.setWindowTitle(QStringLiteral("输入被试编号"));
-    dialog.setModal(true);
-    dialog.setFixedWidth(420);
-    dialog.setStyleSheet(QStringLiteral(
-        "QDialog{background:#121214;color:#f2f2f3;font-family:'Noto Sans CJK SC','Microsoft YaHei UI';}"
-        "QLabel{color:#dcdce0;font-size:14px;background:transparent;}"
-        "QLabel#titleLbl{color:#ffffff;font-size:16px;font-weight:700;}"
-        "QLabel#errorLbl{color:#ff7b82;font-size:12px;}"
-        "QLineEdit{background:#1b1b20;color:#f4f4f5;border:1px solid #3f3f48;padding:8px 12px;font-size:14px;}"
-        "QLineEdit:focus{border-color:#ee2631;}"
-        "QPushButton{background:#2a2a30;color:#f4f4f5;border:1px solid #4d4d55;padding:7px 18px;font-size:13px;}"
-        "QPushButton:hover{background:#383842;}"
-        "QPushButton#primaryBtn{background:#ee2631;border:none;font-weight:600;}"
-        "QPushButton#primaryBtn:hover{background:#ff3b45;}"));
+    class SubjectIdPromptDialog final : public QDialog {
+    public:
+      explicit SubjectIdPromptDialog(QWidget *parent)
+          : QDialog(parent, Qt::Dialog | Qt::FramelessWindowHint) {
+        setAttribute(Qt::WA_TranslucentBackground, true);
+        setModal(true);
+      }
 
-    auto *layout = new QVBoxLayout(&dialog);
-    layout->setContentsMargins(22, 20, 22, 20);
-    layout->setSpacing(12);
+    protected:
+      void mousePressEvent(QMouseEvent *event) override {
+        if (event->button() == Qt::LeftButton && event->position().y() <= 44.0) {
+          dragging_ = true;
+          dragOffset_ = event->globalPosition().toPoint() - frameGeometry().topLeft();
+          event->accept();
+          return;
+        }
+        QDialog::mousePressEvent(event);
+      }
 
-    auto *titleLbl = new QLabel(QStringLiteral("请输入当前被试编号"), &dialog);
-    titleLbl->setObjectName(QStringLiteral("titleLbl"));
-    layout->addWidget(titleLbl);
+      void mouseMoveEvent(QMouseEvent *event) override {
+        if (dragging_ && (event->buttons() & Qt::LeftButton)) {
+          move(event->globalPosition().toPoint() - dragOffset_);
+          event->accept();
+          return;
+        }
+        QDialog::mouseMoveEvent(event);
+      }
 
-    auto *hintLbl = new QLabel(
-        QStringLiteral("该编号将用于命名本次导出的 .xdc 数据文件（不含横杠与特殊符号）。"),
-        &dialog);
-    hintLbl->setWordWrap(true);
-    layout->addWidget(hintLbl);
+      void mouseReleaseEvent(QMouseEvent *event) override {
+        dragging_ = false;
+        QDialog::mouseReleaseEvent(event);
+      }
 
-    auto *input = new QLineEdit(&dialog);
-    input->setPlaceholderText(QStringLiteral("例如：001 或 S01"));
+    private:
+      bool dragging_ = false;
+      QPoint dragOffset_;
+    };
+
+    SubjectIdPromptDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("被试编号 - XDCLAB Eye Tracking"));
+    dialog.setFixedWidth(556);
+
+    auto *outerLayout = new QVBoxLayout(&dialog);
+    outerLayout->setContentsMargins(0, 0, 0, 0);
+    outerLayout->setSpacing(0);
+
+    auto *card = new QWidget(&dialog);
+    card->setObjectName(QStringLiteral("subjectCard"));
+    card->setStyleSheet(QStringLiteral(
+        "QWidget#subjectCard{"
+        "  background-color:#2b2b2e;"
+        "  border:1px solid #4c4c52;"
+        "  border-radius:6px;"
+        "  font-family:'Noto Sans CJK SC','Microsoft YaHei UI';"
+        "}"
+        "QLabel#headerTitle{"
+        "  color:#d6d6da;"
+        "  font-size:13px;"
+        "  background:transparent;"
+        "}"
+        "QPushButton#closeBtn{"
+        "  background:transparent;"
+        "  color:#c8c8cd;"
+        "  border:none;"
+        "  font-size:18px;"
+        "  padding:0px;"
+        "  min-width:24px;"
+        "  max-width:24px;"
+        "  min-height:24px;"
+        "  max-height:24px;"
+        "}"
+        "QPushButton#closeBtn:hover{color:#ffffff;}"
+        "QLabel#fieldLabel{"
+        "  color:#f2f2f5;"
+        "  font-size:20px;"
+        "  font-weight:400;"
+        "  background:transparent;"
+        "}"
+        "QLineEdit#subjectInput{"
+        "  background-color:#dcdcdf;"
+        "  color:#18181b;"
+        "  border:1px solid #c6c6cb;"
+        "  border-radius:2px;"
+        "  padding:0 12px;"
+        "  font-size:16px;"
+        "  selection-background-color:#c22f36;"
+        "  selection-color:#ffffff;"
+        "}"
+        "QLineEdit#subjectInput:focus{"
+        "  background-color:#e5e5e8;"
+        "  border:1px solid #f0f0f2;"
+        "}"
+        "QPushButton#confirmBtn{"
+        "  background-color:#c22f36;"
+        "  color:#ffffff;"
+        "  border:none;"
+        "  border-radius:3px;"
+        "  font-size:16px;"
+        "  font-weight:500;"
+        "  padding:0 20px;"
+        "}"
+        "QPushButton#confirmBtn:hover{background-color:#d93a42;}"
+        "QPushButton#confirmBtn:pressed{background-color:#a32329;}"
+        "QLabel#errorLbl{"
+        "  color:#ff7b82;"
+        "  font-size:12px;"
+        "  background:transparent;"
+        "}"));
+    outerLayout->addWidget(card);
+
+    auto *layout = new QVBoxLayout(card);
+    layout->setContentsMargins(24, 14, 18, 28);
+    layout->setSpacing(18);
+
+    auto *headerRow = new QHBoxLayout();
+    headerRow->setContentsMargins(0, 0, 0, 0);
+    headerRow->setSpacing(8);
+    auto *headerTitle = new QLabel(QStringLiteral("被试编号 - XDCLAB Eye Tracking"), card);
+    headerTitle->setObjectName(QStringLiteral("headerTitle"));
+    auto *closeBtn = new QPushButton(QStringLiteral("×"), card);
+    closeBtn->setObjectName(QStringLiteral("closeBtn"));
+    closeBtn->setCursor(Qt::PointingHandCursor);
+    closeBtn->setFocusPolicy(Qt::NoFocus);
+    headerRow->addWidget(headerTitle);
+    headerRow->addStretch(1);
+    headerRow->addWidget(closeBtn);
+    layout->addLayout(headerRow);
+
+    auto *formRow = new QHBoxLayout();
+    formRow->setContentsMargins(0, 4, 6, 0);
+    formRow->setSpacing(12);
+
+    auto *fieldLbl = new QLabel(QStringLiteral("被试编号："), card);
+    fieldLbl->setObjectName(QStringLiteral("fieldLabel"));
+
+    auto *input = new QLineEdit(card);
+    input->setObjectName(QStringLiteral("subjectInput"));
+    input->setFixedHeight(40);
     input->setText(currentSubjectId_);
     input->selectAll();
-    layout->addWidget(input);
 
-    auto *errorLbl = new QLabel(&dialog);
+    auto *confirmBtn = new QPushButton(QStringLiteral("确认"), card);
+    confirmBtn->setObjectName(QStringLiteral("confirmBtn"));
+    confirmBtn->setFixedSize(84, 40);
+    confirmBtn->setCursor(Qt::PointingHandCursor);
+    confirmBtn->setDefault(true);
+
+    formRow->addWidget(fieldLbl);
+    formRow->addWidget(input, 1);
+    formRow->addWidget(confirmBtn);
+    layout->addLayout(formRow);
+
+    auto *errorLbl = new QLabel(card);
     errorLbl->setObjectName(QStringLiteral("errorLbl"));
     errorLbl->setVisible(false);
     layout->addWidget(errorLbl);
-
-    auto *btnRow = new QHBoxLayout();
-    auto *cancelBtn = new QPushButton(QStringLiteral("取消"), &dialog);
-    auto *okBtn = new QPushButton(QStringLiteral("确定"), &dialog);
-    okBtn->setObjectName(QStringLiteral("primaryBtn"));
-    okBtn->setDefault(true);
-    btnRow->addStretch(1);
-    btnRow->addWidget(cancelBtn);
-    btnRow->addWidget(okBtn);
-    layout->addLayout(btnRow);
 
     QString acceptedId;
     const auto tryAccept = [&] {
@@ -7204,15 +7526,22 @@ private:
       if (cleaned.isEmpty()) {
         errorLbl->setText(QStringLiteral("请输入有效的被试编号（字母或数字）"));
         errorLbl->setVisible(true);
+        dialog.adjustSize();
         input->setFocus();
         return;
       }
       acceptedId = cleaned;
       dialog.accept();
     };
-    connect(okBtn, &QPushButton::clicked, &dialog, tryAccept);
+    connect(confirmBtn, &QPushButton::clicked, &dialog, tryAccept);
     connect(input, &QLineEdit::returnPressed, &dialog, tryAccept);
-    connect(cancelBtn, &QPushButton::clicked, &dialog, &QDialog::reject);
+    connect(closeBtn, &QPushButton::clicked, &dialog, &QDialog::reject);
+
+    dialog.adjustSize();
+    if (QWidget *topWin = window(); topWin != nullptr && topWin->isVisible()) {
+      const QRect hostRect = topWin->frameGeometry();
+      dialog.move(hostRect.center() - QPoint(dialog.width() / 2, dialog.height() / 2));
+    }
 
     input->setFocus();
     if (dialog.exec() != QDialog::Accepted || acceptedId.isEmpty()) {
@@ -7317,7 +7646,7 @@ private:
     if (!sameWearer) {
       deactivateMappingForNewWearer();
       actionFeedback_ = QStringLiteral("已清除之前的校准，请为当前佩戴者重新校准");
-      showCalibrationPreparation();
+      showCalibrationPreparation(true);
       refreshStatus();
       update();
       return;
@@ -7332,7 +7661,7 @@ private:
     if (etcap::recordingMappingRequired(demoMode_,
                                         hasActiveMappingForRecording())) {
       actionFeedback_ = QStringLiteral("当前校准已失效，请重新校准");
-      showCalibrationPreparation();
+      showCalibrationPreparation(true);
       refreshStatus();
       update();
       return;
@@ -7463,7 +7792,7 @@ private:
         return;
       }
       setStickyActionFeedback(QStringLiteral("录制前，请先完成校准"));
-      showCalibrationPreparation(false);
+      showCalibrationPreparation(true);
       return;
     }
     if (!startRecording()) {
@@ -7483,13 +7812,11 @@ private:
     QString prefix;
     switch (activeHardwareKit_) {
     case etcap::HardwareKit::ProV1:
-      prefix = QStringLiteral("prov1");
-      break;
     case etcap::HardwareKit::OneToThreePro:
-      prefix = QStringLiteral("prov2");
+      prefix = QStringLiteral("Pro");
       break;
     case etcap::HardwareKit::ThreeUsbLite:
-      prefix = QStringLiteral("lite");
+      prefix = QStringLiteral("Lite");
       break;
     default: {
       const auto leftModel =
@@ -8216,11 +8543,14 @@ private:
   bool analysisWriterFailed_ = false;
   bool hoverValid_ = false;
   bool saveLocationHovered_ = false;
+  bool gazeColorHovered_ = false;
   bool infoFeedbackHovered_ = false;
   bool bannerFeedbackHovered_ = false;
   bool draggingOverlayOpacity_ = false;
   bool draggingEyePreviewSize_ = false;
   bool showGaze_ = true;
+  QColor gazeColor_ = etcap::defaultOrganicGazeColor();
+  std::function<void(const QColor &)> gazeColorChangedHandler_;
   bool showEyeOverlay_ = true;
   bool showEyePreview_ = true;
   bool developerMode_ = false;
@@ -8448,6 +8778,15 @@ ExperienceWindow::ExperienceWindow(bool demoMode, QWidget *parent,
       modeStack_);
   playbackWindow_ =
       static_cast<PlaybackModePage *>(playbackModePage_)->player();
+  if (playbackWindow_ != nullptr && acquisitionPage_ != nullptr) {
+    playbackWindow_->setGazeColor(acquisitionPage_->gazeColor());
+    acquisitionPage_->setGazeColorChangedHandler(
+        [this](const QColor &c) {
+          if (playbackWindow_ != nullptr) {
+            playbackWindow_->setGazeColor(c);
+          }
+        });
+  }
   qWarning("launch checkpoint: embedded playback created");
 
   modeStack_->addWidget(acquisitionPage_);
@@ -8811,6 +9150,18 @@ int ExperienceWindow::gazeTrailDurationMsForTest() const {
 
 int ExperienceWindow::gazeTrailPeakAlphaForTest() const {
   return acquisitionPage_->gazeTrailPeakAlphaForTest();
+}
+
+QColor ExperienceWindow::gazeColorForTest() const {
+  return acquisitionPage_->gazeColor();
+}
+
+void ExperienceWindow::setGazeColorForTest(const QColor &color) {
+  acquisitionPage_->setGazeColor(color, false);
+}
+
+QRectF ExperienceWindow::gazeColorSwatchRectForTest(int index) const {
+  return acquisitionPage_->gazeColorSwatchRectForTest(index);
 }
 
 bool ExperienceWindow::infoModelSelectionVisibleForTest() const {
