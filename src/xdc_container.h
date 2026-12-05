@@ -7,6 +7,7 @@
 #include <QtCore/QByteArray>
 #include <QtCore/QByteArrayView>
 #include <QtCore/QJsonObject>
+#include <QtCore/QList>
 #include <QtCore/QString>
 #include <QtCore/QtGlobal>
 
@@ -24,6 +25,7 @@ public:
   [[nodiscard]] bool open(const std::filesystem::path &path, QString *error = nullptr);
   void close();
   [[nodiscard]] bool isOpen() const noexcept;
+  [[nodiscard]] QList<QByteArray> entryNames() const;
   [[nodiscard]] quint64 entrySize(const QByteArray &name) const;
   [[nodiscard]] QByteArray readEntry(const QByteArray &name, QString *error = nullptr);
   [[nodiscard]] bool visitEntryChunks(const QByteArray &name,

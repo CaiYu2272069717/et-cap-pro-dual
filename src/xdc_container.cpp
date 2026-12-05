@@ -16,6 +16,7 @@
 
 #include <QtCore/QDateTime>
 #include <QtCore/QFileInfo>
+#include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonParseError>
 #include <QtCore/QJsonValue>
@@ -103,6 +104,25 @@ const std::vector<QByteArray> &canonicalSourceNames(quint32 entryCount) {
     return binocularTrackingNames;
   }
   return entryCount == kBinocularEntryCount ? binocularNames : legacyNames;
+}
+
+const std::vector<QByteArray> &optionalAttachmentEntryNames() {
+  static const std::vector<QByteArray> names = {
+      QByteArrayLiteral("data.csv"),
+      QByteArrayLiteral("calibration_mapping_report.png"),
+      QByteArrayLiteral("calibration_report.json"),
+      QByteArrayLiteral("calibration_samples.csv"),
+      QByteArrayLiteral("calibration_result.json"),
+      QByteArrayLiteral("quality_report.html"),
+      QByteArrayLiteral("quality_report.json"),
+      QByteArrayLiteral("session_meta.json"),
+  };
+  return names;
+}
+
+bool isOptionalAttachmentEntryName(const QByteArray &name) {
+  const auto &names = optionalAttachmentEntryNames();
+  return std::find(names.begin(), names.end(), name) != names.end();
 }
 
 void setError(QString *error, const QString &message) {
@@ -247,9 +267,10 @@ bool rangeWithin(quint64 offset, quint64 size, quint64 limit) {
   return offset <= limit && size <= limit - offset;
 }
 
-QJsonObject makeManifest(const std::filesystem::path &sessionDirectory, quint32 entryCount) {
-  const bool binocular = entryCount != kLegacyEntryCount;
-  const bool hasRightTracking = entryCount == kBinocularTrackingEntryCount;
+QJsonObject makeManifest(const std::filesystem::path &sessionDirectory, quint32 canonicalEntryCount,
+                         const std::vector<QByteArray> &attachments) {
+  const bool binocular = canonicalEntryCount != kLegacyEntryCount;
+  const bool hasRightTracking = canonicalEntryCount == kBinocularTrackingEntryCount;
   QJsonObject contents;
   contents.insert(QStringLiteral("scene_video"), QStringLiteral("Scene.mjpeg"));
   contents.insert(QStringLiteral("scene_timestamps"), QStringLiteral("Scene_timestamps.csv"));
@@ -281,12 +302,20 @@ QJsonObject makeManifest(const std::filesystem::path &sessionDirectory, quint32 
                   hasRightTracking ? QStringLiteral("eye_tracking_csv_v3")
                                    : QStringLiteral("eye_tracking_csv_v2"));
   manifest.insert(QStringLiteral("contents"), contents);
+  if (!attachments.empty()) {
+    QJsonArray attachmentArray;
+    for (const QByteArray &name : attachments) {
+      attachmentArray.append(QString::fromUtf8(name));
+    }
+    manifest.insert(QStringLiteral("attachments"), attachmentArray);
+  }
   return manifest;
 }
 
-bool validateManifestObject(const QJsonObject &manifest, quint32 entryCount, QString *error) {
-  const bool binocular = entryCount != kLegacyEntryCount;
-  const bool hasRightTracking = entryCount == kBinocularTrackingEntryCount;
+bool validateManifestObject(const QJsonObject &manifest, quint32 canonicalEntryCount,
+                            const std::set<QByteArray> &actualAttachments, QString *error) {
+  const bool binocular = canonicalEntryCount != kLegacyEntryCount;
+  const bool hasRightTracking = canonicalEntryCount == kBinocularTrackingEntryCount;
   const QJsonValue schemaVersion = manifest.value(QStringLiteral("schema_version"));
   const double expectedSchemaVersion = hasRightTracking ? 3.0 : binocular ? 2.0 : 1.0;
   if (!schemaVersion.isDouble() || schemaVersion.toDouble() != expectedSchemaVersion) {
@@ -352,6 +381,31 @@ bool validateManifestObject(const QJsonObject &manifest, quint32 entryCount, QSt
   for (const auto &item : expected) {
     if (contents.value(item.first) != item.second) {
       setError(error, QStringLiteral("XDC manifest content name %1 is invalid.").arg(item.first));
+      return false;
+    }
+  }
+  const QJsonValue attachmentsValue = manifest.value(QStringLiteral("attachments"));
+  if (actualAttachments.empty()) {
+    if (!attachmentsValue.isUndefined() &&
+        (!attachmentsValue.isArray() || !attachmentsValue.toArray().isEmpty())) {
+      setError(error, QStringLiteral("XDC manifest attachments list does not match directory."));
+      return false;
+    }
+  } else {
+    if (!attachmentsValue.isArray()) {
+      setError(error, QStringLiteral("XDC manifest is missing attachments list."));
+      return false;
+    }
+    std::set<QByteArray> declaredAttachments;
+    for (const QJsonValue &val : attachmentsValue.toArray()) {
+      if (!val.isString()) {
+        setError(error, QStringLiteral("XDC manifest contains a non-string attachment name."));
+        return false;
+      }
+      declaredAttachments.insert(val.toString().toUtf8());
+    }
+    if (declaredAttachments != actualAttachments) {
+      setError(error, QStringLiteral("XDC manifest attachments list does not match directory."));
       return false;
     }
   }
@@ -687,32 +741,55 @@ XdcWriteResult writeXdcArchive(const std::filesystem::path &sessionDirectory,
         "Recording session contains right-eye analysis without a right-eye stream pair.");
     return result;
   }
-  const quint32 entryCount = hasRightEyeTracking
-                                 ? kBinocularTrackingEntryCount
-                                 : binocular ? kBinocularEntryCount : kLegacyEntryCount;
-  const auto &sourceNames = canonicalSourceNames(entryCount);
+  const quint32 canonicalEntryCount =
+      hasRightEyeTracking ? kBinocularTrackingEntryCount
+                          : binocular ? kBinocularEntryCount : kLegacyEntryCount;
+  const auto &canonicalSources = canonicalSourceNames(canonicalEntryCount);
 
-  std::vector<std::filesystem::path> sourcePaths(sourceNames.size());
-  for (std::size_t index = 0; index < sourceNames.size(); ++index) {
-    sourcePaths[index] = pathFromName(sessionDirectory, sourceNames[index]);
+  std::vector<QByteArray> sourceNames = canonicalSources;
+  std::vector<std::filesystem::path> sourcePaths;
+  sourcePaths.reserve(canonicalSources.size() + optionalAttachmentEntryNames().size());
+  for (std::size_t index = 0; index < canonicalSources.size(); ++index) {
+    const std::filesystem::path resolved = pathFromName(sessionDirectory, canonicalSources[index]);
     const std::filesystem::path normalizedSource =
-        std::filesystem::absolute(sourcePaths[index], filesystemError).lexically_normal();
+        std::filesystem::absolute(resolved, filesystemError).lexically_normal();
     if (filesystemError) {
       result.error = QStringLiteral("Could not resolve recording input %1.")
-                         .arg(QString::fromUtf8(sourceNames[index]));
+                         .arg(QString::fromUtf8(canonicalSources[index]));
       return result;
     }
     if (normalizedSource == normalizedOutput) {
       result.error = QStringLiteral("XDC output must not overwrite a recording source file.");
       return result;
     }
+    sourcePaths.push_back(resolved);
   }
+
+  std::vector<QByteArray> includedAttachments;
+  for (const QByteArray &attachmentName : optionalAttachmentEntryNames()) {
+    const std::filesystem::path candidate = pathFromName(sessionDirectory, attachmentName);
+    std::error_code attachError;
+    if (!std::filesystem::is_regular_file(candidate, attachError) || attachError) {
+      continue;
+    }
+    const std::filesystem::path normalizedSource =
+        std::filesystem::absolute(candidate, attachError).lexically_normal();
+    if (attachError || normalizedSource == normalizedOutput) {
+      continue;
+    }
+    includedAttachments.push_back(attachmentName);
+    sourceNames.push_back(attachmentName);
+    sourcePaths.push_back(candidate);
+  }
+
+  const quint32 entryCount =
+      canonicalEntryCount + static_cast<quint32>(includedAttachments.size());
 
   const auto removePartial = [&partialPath]() {
     std::error_code ignored;
     std::filesystem::remove(partialPath, ignored);
   };
-  for (std::size_t index = 0; index < sourcePaths.size(); ++index) {
+  for (std::size_t index = 0; index < canonicalSources.size(); ++index) {
     filesystemError.clear();
     if (!std::filesystem::is_regular_file(sourcePaths[index], filesystemError) || filesystemError) {
       removePartial();
@@ -754,7 +831,8 @@ XdcWriteResult writeXdcArchive(const std::filesystem::path &sessionDirectory,
   quint64 outputOffset = kHeaderSize;
 
   const QByteArray manifestBytes =
-      QJsonDocument(makeManifest(sessionDirectory, entryCount)).toJson(QJsonDocument::Compact);
+      QJsonDocument(makeManifest(sessionDirectory, canonicalEntryCount, includedAttachments))
+          .toJson(QJsonDocument::Compact);
   WriteEntry manifestEntry;
   manifestEntry.name = QByteArrayLiteral("manifest.json");
   manifestEntry.offset = outputOffset;
@@ -903,13 +981,14 @@ bool XdcArchive::open(const std::filesystem::path &path, QString *error) {
     return false;
   }
   const quint32 entryCount = littleEndian32(header.data() + 12);
-  if (entryCount != kLegacyEntryCount && entryCount != kBinocularEntryCount &&
-      entryCount != kBinocularTrackingEntryCount) {
-    setError(error, QStringLiteral("XDC v1 must contain exactly seven, nine, or ten entries."));
+  const quint32 maxAllowedEntries =
+      kBinocularTrackingEntryCount +
+      static_cast<quint32>(optionalAttachmentEntryNames().size());
+  if (entryCount < kLegacyEntryCount || entryCount > maxAllowedEntries) {
+    setError(error, QStringLiteral("XDC v1 entry count %1 is out of valid range.")
+                        .arg(entryCount));
     return false;
   }
-  const bool binocular = entryCount != kLegacyEntryCount;
-  const auto &expectedEntryNames = canonicalEntryNames(entryCount);
 
   const quint64 manifestOffset = littleEndian64(header.data() + 16);
   const quint64 manifestSize = littleEndian64(header.data() + 24);
@@ -926,6 +1005,7 @@ bool XdcArchive::open(const std::filesystem::path &path, QString *error) {
   }
 
   std::map<QByteArray, Entry> parsedEntries;
+  const auto &allKnownCanonicalNames = canonicalEntryNames(kBinocularTrackingEntryCount);
   quint64 remainingDirectory = directorySize;
   if (!seekInput(input, directoryOffset)) {
     setError(error, QStringLiteral("Could not seek to the XDC directory."));
@@ -973,8 +1053,10 @@ bool XdcArchive::open(const std::filesystem::path &path, QString *error) {
       setError(error, QStringLiteral("XDC directory contains an unsafe entry name."));
       return false;
     }
-    if (std::find(expectedEntryNames.begin(), expectedEntryNames.end(), name) ==
-        expectedEntryNames.end()) {
+    const bool isCanonicalName =
+        std::find(allKnownCanonicalNames.begin(), allKnownCanonicalNames.end(), name) !=
+        allKnownCanonicalNames.end();
+    if (!isCanonicalName && !isOptionalAttachmentEntryName(name)) {
       setError(error, QStringLiteral("XDC directory contains non-canonical entry %1.")
                           .arg(QString::fromUtf8(name)));
       return false;
@@ -996,12 +1078,42 @@ bool XdcArchive::open(const std::filesystem::path &path, QString *error) {
     setError(error, QStringLiteral("XDC directory size does not match its declared records."));
     return false;
   }
+
+  const bool hasRightEyeVideo = parsedEntries.count(QByteArrayLiteral("Right Eye.mjpeg")) > 0;
+  const bool hasRightEyeTimestamps =
+      parsedEntries.count(QByteArrayLiteral("Right Eye_timestamps.csv")) > 0;
+  if (hasRightEyeVideo != hasRightEyeTimestamps) {
+    setError(error, QStringLiteral("XDC directory contains an incomplete right-eye stream pair."));
+    return false;
+  }
+  const bool binocular = hasRightEyeVideo;
+  const bool hasRightTracking =
+      parsedEntries.count(QByteArrayLiteral("right_eye_tracking.csv")) > 0;
+  if (hasRightTracking && !binocular) {
+    setError(error,
+             QStringLiteral("XDC directory contains right_eye_tracking.csv without binocular video."));
+    return false;
+  }
+  const quint32 canonicalEntryCount =
+      hasRightTracking ? kBinocularTrackingEntryCount
+                       : binocular ? kBinocularEntryCount : kLegacyEntryCount;
+  const auto &expectedEntryNames = canonicalEntryNames(canonicalEntryCount);
   for (const QByteArray &name : expectedEntryNames) {
     if (parsedEntries.find(name) == parsedEntries.end()) {
       setError(error, QStringLiteral("XDC directory is missing canonical entry %1.")
                           .arg(QString::fromUtf8(name)));
       return false;
     }
+  }
+  std::set<QByteArray> actualAttachments;
+  for (const auto &item : parsedEntries) {
+    if (isOptionalAttachmentEntryName(item.first)) {
+      actualAttachments.insert(item.first);
+    }
+  }
+  if (parsedEntries.size() != canonicalEntryCount + actualAttachments.size()) {
+    setError(error, QStringLiteral("XDC directory contains unexpected entries."));
+    return false;
   }
 
   const Entry &manifestEntry = parsedEntries.at(QByteArrayLiteral("manifest.json"));
@@ -1052,7 +1164,7 @@ bool XdcArchive::open(const std::filesystem::path &path, QString *error) {
     return false;
   }
   const QJsonObject parsedManifest = manifestDocument.object();
-  if (!validateManifestObject(parsedManifest, entryCount, error)) {
+  if (!validateManifestObject(parsedManifest, canonicalEntryCount, actualAttachments, error)) {
     return false;
   }
 
@@ -1101,9 +1213,16 @@ void XdcArchive::close() {
 }
 
 bool XdcArchive::isOpen() const noexcept {
-  return !path_.empty() &&
-         (entries_.size() == kLegacyEntryCount || entries_.size() == kBinocularEntryCount ||
-          entries_.size() == kBinocularTrackingEntryCount);
+  return !path_.empty() && entries_.size() >= kLegacyEntryCount;
+}
+
+QList<QByteArray> XdcArchive::entryNames() const {
+  QList<QByteArray> names;
+  names.reserve(static_cast<qsizetype>(entries_.size()));
+  for (const auto &item : entries_) {
+    names.push_back(item.first);
+  }
+  return names;
 }
 
 quint64 XdcArchive::entrySize(const QByteArray &name) const {

@@ -77,6 +77,7 @@
 #include <QtWidgets/QDialog>
 #include <QtWidgets/QHBoxLayout>
 #include <QtWidgets/QLabel>
+#include <QtWidgets/QLineEdit>
 #include <QtWidgets/QMenu>
 #include <QtWidgets/QMessageBox>
 #include <QtWidgets/QPushButton>
@@ -1881,6 +1882,18 @@ public:
 
   [[nodiscard]] QString actionFeedbackTextForTest() const {
     return actionFeedback_;
+  }
+
+  void setSubjectIdForTest(const QString &subjectId) {
+    currentSubjectId_ = etcap::sanitizeSessionToken(subjectId);
+  }
+
+  [[nodiscard]] QString subjectIdForTest() const {
+    return currentSubjectId_;
+  }
+
+  void suppressSubjectIdPromptForTest(bool suppress) {
+    subjectIdPromptSuppressedForTest_ = suppress;
   }
 
   void resetPanelAnimationForTest() {
@@ -6910,7 +6923,7 @@ private:
       return;
     }
     if (action == Action::Calibration) {
-      showCalibrationPreparation();
+      showCalibrationPreparation(true);
       refreshStatus();
       update();
       return;
@@ -7133,10 +7146,96 @@ private:
     return true;
   }
 
-  void showCalibrationPreparation() {
+  [[nodiscard]] bool promptSubjectIdDialog() {
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("输入被试编号"));
+    dialog.setModal(true);
+    dialog.setFixedWidth(420);
+    dialog.setStyleSheet(QStringLiteral(
+        "QDialog{background:#121214;color:#f2f2f3;font-family:'Noto Sans CJK SC','Microsoft YaHei UI';}"
+        "QLabel{color:#dcdce0;font-size:14px;background:transparent;}"
+        "QLabel#titleLbl{color:#ffffff;font-size:16px;font-weight:700;}"
+        "QLabel#errorLbl{color:#ff7b82;font-size:12px;}"
+        "QLineEdit{background:#1b1b20;color:#f4f4f5;border:1px solid #3f3f48;padding:8px 12px;font-size:14px;}"
+        "QLineEdit:focus{border-color:#ee2631;}"
+        "QPushButton{background:#2a2a30;color:#f4f4f5;border:1px solid #4d4d55;padding:7px 18px;font-size:13px;}"
+        "QPushButton:hover{background:#383842;}"
+        "QPushButton#primaryBtn{background:#ee2631;border:none;font-weight:600;}"
+        "QPushButton#primaryBtn:hover{background:#ff3b45;}"));
+
+    auto *layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(22, 20, 22, 20);
+    layout->setSpacing(12);
+
+    auto *titleLbl = new QLabel(QStringLiteral("请输入当前被试编号"), &dialog);
+    titleLbl->setObjectName(QStringLiteral("titleLbl"));
+    layout->addWidget(titleLbl);
+
+    auto *hintLbl = new QLabel(
+        QStringLiteral("该编号将用于命名本次导出的 .xdc 数据文件（不含横杠与特殊符号）。"),
+        &dialog);
+    hintLbl->setWordWrap(true);
+    layout->addWidget(hintLbl);
+
+    auto *input = new QLineEdit(&dialog);
+    input->setPlaceholderText(QStringLiteral("例如：001 或 S01"));
+    input->setText(currentSubjectId_);
+    input->selectAll();
+    layout->addWidget(input);
+
+    auto *errorLbl = new QLabel(&dialog);
+    errorLbl->setObjectName(QStringLiteral("errorLbl"));
+    errorLbl->setVisible(false);
+    layout->addWidget(errorLbl);
+
+    auto *btnRow = new QHBoxLayout();
+    auto *cancelBtn = new QPushButton(QStringLiteral("取消"), &dialog);
+    auto *okBtn = new QPushButton(QStringLiteral("确定"), &dialog);
+    okBtn->setObjectName(QStringLiteral("primaryBtn"));
+    okBtn->setDefault(true);
+    btnRow->addStretch(1);
+    btnRow->addWidget(cancelBtn);
+    btnRow->addWidget(okBtn);
+    layout->addLayout(btnRow);
+
+    QString acceptedId;
+    const auto tryAccept = [&] {
+      const QString cleaned = etcap::sanitizeSessionToken(input->text());
+      if (cleaned.isEmpty()) {
+        errorLbl->setText(QStringLiteral("请输入有效的被试编号（字母或数字）"));
+        errorLbl->setVisible(true);
+        input->setFocus();
+        return;
+      }
+      acceptedId = cleaned;
+      dialog.accept();
+    };
+    connect(okBtn, &QPushButton::clicked, &dialog, tryAccept);
+    connect(input, &QLineEdit::returnPressed, &dialog, tryAccept);
+    connect(cancelBtn, &QPushButton::clicked, &dialog, &QDialog::reject);
+
+    input->setFocus();
+    if (dialog.exec() != QDialog::Accepted || acceptedId.isEmpty()) {
+      return false;
+    }
+    currentSubjectId_ = acceptedId;
+    qCInfo(kAppLog).noquote()
+        << QStringLiteral("Subject ID set for calibration/recording: %1").arg(currentSubjectId_);
+    return true;
+  }
+
+  void showCalibrationPreparation(bool promptSubjectIdIfInactive = false) {
     cancelRecordingWearerConfirmation();
     if (!ensureCamerasReadyForOperation(QStringLiteral("无法进入校准"))) {
       return;
+    }
+    if (promptSubjectIdIfInactive && !hasActiveMappingForRecording() &&
+        !demoMode_ && !subjectIdPromptSuppressedForTest_) {
+      if (!promptSubjectIdDialog()) {
+        setStickyActionFeedback(QStringLiteral("已取消输入被试编号"));
+        update();
+        return;
+      }
     }
     QScreen *chosenScreen = nullptr;
     if (!promptCalibrationScreenSelection(&chosenScreen)) {
@@ -7339,14 +7438,16 @@ private:
     } else if (cal.valid && cal.fit_rms_px > 0.0) {
       text += QStringLiteral(" · RMS %1px").arg(cal.fit_rms_px, 0, 'f', 1);
     }
-    text += QStringLiteral(" · 已生成 quality_report.html");
+    if (rawOnly) {
+      text += QStringLiteral(" · 已生成 quality_report.html");
+    } else {
+      text += QStringLiteral(" · 已打包为 .xdc");
+    }
     return text;
   }
 
   void requestStartRecording() {
-    if (recordingWearerConfirmationPending_) {
-      return;
-    }
+    cancelRecordingWearerConfirmation();
     if (!recordingStartPreflight()) {
       showRecordingFailureNotification(
           QStringLiteral("无法开始录制，请检查设备状态后重试"));
@@ -7361,34 +7462,59 @@ private:
         }
         return;
       }
-      actionFeedback_ = QStringLiteral("录制前，请先为当前佩戴者完成校准");
-      showCalibrationPreparation();
+      setStickyActionFeedback(QStringLiteral("录制前，请先完成校准"));
+      showCalibrationPreparation(false);
       return;
     }
-    showRecordingWearerConfirmation();
+    if (!startRecording()) {
+      showRecordingFailureNotification(
+          QStringLiteral("无法开始录制，请检查保存位置和设备状态后重试"));
+      refreshStatus();
+      update();
+      return;
+    }
+    clearTransientNotification();
+    refreshStatus();
+    update();
   }
 
   [[nodiscard]] std::filesystem::path createSessionOutputDirectory(
       etcap::SessionOutputKind kind) const {
-    const auto leftModel =
-        eye_.enabled() ? eye_.spec().cameraModel : etcap::CameraModel::Unknown;
-    const auto rightModel =
-        rightEye_.enabled() ? rightEye_.spec().cameraModel : etcap::CameraModel::Unknown;
-    const bool hasLiteEye =
-        leftModel == etcap::CameraModel::LiteEye30 || rightModel == etcap::CameraModel::LiteEye30;
-    const bool hasProEye =
-        leftModel == etcap::CameraModel::ProEye240 || rightModel == etcap::CameraModel::ProEye240;
-    auto model = scene_.spec().cameraModel;
-    if (hasLiteEye) {
-      model = etcap::CameraModel::LiteEye30;
-    } else if (hasProEye) {
-      model = etcap::CameraModel::ProEye240;
+    QString prefix;
+    switch (activeHardwareKit_) {
+    case etcap::HardwareKit::ProV1:
+      prefix = QStringLiteral("prov1");
+      break;
+    case etcap::HardwareKit::OneToThreePro:
+      prefix = QStringLiteral("prov2");
+      break;
+    case etcap::HardwareKit::ThreeUsbLite:
+      prefix = QStringLiteral("lite");
+      break;
+    default: {
+      const auto leftModel =
+          eye_.enabled() ? eye_.spec().cameraModel : etcap::CameraModel::Unknown;
+      const auto rightModel =
+          rightEye_.enabled() ? rightEye_.spec().cameraModel : etcap::CameraModel::Unknown;
+      const bool hasLiteEye =
+          leftModel == etcap::CameraModel::LiteEye30 || rightModel == etcap::CameraModel::LiteEye30;
+      const bool hasProEye =
+          leftModel == etcap::CameraModel::ProEye240 || rightModel == etcap::CameraModel::ProEye240;
+      auto model = scene_.spec().cameraModel;
+      if (hasLiteEye) {
+        model = etcap::CameraModel::LiteEye30;
+      } else if (hasProEye) {
+        model = etcap::CameraModel::ProEye240;
+      }
+      prefix = hasLiteEye && hasProEye
+                   ? QStringLiteral("litepro")
+                   : QString::fromLatin1(etcap::cameraModelOutputPrefix(model));
+      break;
     }
-    const QString prefix = hasLiteEye && hasProEye
-                               ? QStringLiteral("lite-pro")
-                               : QString::fromLatin1(etcap::cameraModelOutputPrefix(model));
-    return etcap::makeUniqueSessionOutputPath(std::filesystem::path(outputRoot_.toStdWString()),
-                                             prefix, QDateTime::currentDateTime(), kind);
+    }
+    return etcap::makeUniqueSessionOutputPath(
+        std::filesystem::path(outputRoot_.toStdWString()), prefix,
+        QDateTime::currentDateTime(), kind, currentSubjectId_);
   }
 
   void writeSessionMetaForDirectory(const std::filesystem::path &session,
@@ -7826,8 +7952,10 @@ private:
       completed.calSummary = job.calSummary;
       completed.isCalibration = job.isCalibration;
       try {
-        completed.result = etcap::packageRecordingSession(job.sessionDir);
-        if (completed.result.ok) {
+        // Generate data.csv and final quality reports BEFORE packaging so every
+        // auxiliary file gets embedded inside the .xdc archive and cleaned up on disk.
+        const etcap::SceneGazeExportResult gazeRes = etcap::writeSceneGazeCsv(job.sessionDir);
+        if (gazeRes.ok) {
           completed.usability = etcap::summarizeDataCsvUsability(job.sessionDir / "data.csv");
           (void)etcap::writeSessionQualityReportJson(
               job.sessionDir, job.kitLabel, job.backendLabel, job.qualityStats,
@@ -7838,6 +7966,7 @@ private:
               completed.usability.available ? &completed.usability : nullptr,
               job.calSummary.valid ? &job.calSummary : nullptr);
         }
+        completed.result = etcap::packageRecordingSession(job.sessionDir);
       } catch (const std::exception &exception) {
         completed.result.retainedSessionPath = job.sessionDir;
         completed.result.error = QStringLiteral("XDC 封装异常：%1")
@@ -8221,6 +8350,8 @@ private:
   QString rightEyeCameraProfileKey_;
   QString selectedDriverDeviceKey_;
   QString outputRoot_;
+  QString currentSubjectId_;
+  bool subjectIdPromptSuppressedForTest_ = false;
   QString recordingPath_;
   std::filesystem::path calibrationSessionDir_;
   bool calibrationRecordingActive_ = false;
@@ -8478,6 +8609,24 @@ QString ExperienceWindow::actionFeedbackTextForTest() const {
   return acquisitionPage_ == nullptr
              ? QString()
              : acquisitionPage_->actionFeedbackTextForTest();
+}
+
+void ExperienceWindow::setSubjectIdForTest(const QString &subjectId) {
+  if (acquisitionPage_ != nullptr) {
+    acquisitionPage_->setSubjectIdForTest(subjectId);
+  }
+}
+
+QString ExperienceWindow::subjectIdForTest() const {
+  return acquisitionPage_ == nullptr
+             ? QString()
+             : acquisitionPage_->subjectIdForTest();
+}
+
+void ExperienceWindow::suppressSubjectIdPromptForTest(bool suppress) {
+  if (acquisitionPage_ != nullptr) {
+    acquisitionPage_->suppressSubjectIdPromptForTest(suppress);
+  }
 }
 
 void ExperienceWindow::enterPlaybackMode() {

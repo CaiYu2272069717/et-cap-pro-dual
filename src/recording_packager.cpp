@@ -26,50 +26,52 @@
 namespace etcap {
 namespace {
 
-constexpr std::array<const char *, 10> kSessionFiles = {
-    "Scene.mjpeg",          "Scene_timestamps.csv", "Left Eye.mjpeg",
-    "Left Eye_timestamps.csv", "Right Eye.mjpeg",       "Right Eye_timestamps.csv",
-    "eye_tracking.csv",        "right_eye_tracking.csv", "active_mapping.json",
+constexpr std::array<const char *, 17> kSessionFiles = {
+    "Scene.mjpeg",
+    "Scene_timestamps.csv",
+    "Left Eye.mjpeg",
+    "Left Eye_timestamps.csv",
+    "Right Eye.mjpeg",
+    "Right Eye_timestamps.csv",
+    "eye_tracking.csv",
+    "right_eye_tracking.csv",
+    "active_mapping.json",
     kCalibrationMappingReportFileName,
+    "data.csv",
+    "calibration_report.json",
+    "calibration_samples.csv",
+    "calibration_result.json",
+    "quality_report.html",
+    "quality_report.json",
+    "session_meta.json",
 };
 
 struct PackagePaths {
   std::filesystem::path finalPath;
   std::filesystem::path partialPath;
-  std::filesystem::path reportPath;
-  std::filesystem::path reportPartialPath;
 };
 
 PackagePaths reserveUniquePackagePaths(const std::filesystem::path &sessionDirectory,
                                        QString *error) {
   const std::wstring base = sessionDirectory.filename().wstring();
   for (std::uint32_t suffix = 0; suffix < 1000000; ++suffix) {
-    const std::wstring stem = suffix == 0 ? base : base + L"-" + std::to_wstring(suffix);
+    const std::wstring stem = suffix == 0 ? base : base + std::to_wstring(suffix);
     const std::filesystem::path finalPath = sessionDirectory / (stem + L".xdc");
     const std::filesystem::path partialPath = sessionDirectory / (stem + L".xdc.partial");
-    const std::filesystem::path reportPath =
-        sessionDirectory / (stem + L"-calibration-report.png");
-    const std::filesystem::path reportPartialPath =
-        sessionDirectory / (stem + L"-calibration-report.png.partial");
     std::error_code finalError;
-    std::error_code reportError;
-    std::error_code reportPartialError;
     const bool finalExists = std::filesystem::exists(finalPath, finalError);
-    const bool reportExists = std::filesystem::exists(reportPath, reportError);
-    const bool reportPartialExists =
-        std::filesystem::exists(reportPartialPath, reportPartialError);
-    if (finalError || reportError || reportPartialError) {
+    if (finalError) {
       *error = QStringLiteral("无法检查录制输出文件名");
       return {};
     }
-    if (finalExists || reportExists || reportPartialExists) {
+    if (finalExists) {
       continue;
     }
     QFile reservation(QString::fromStdWString(partialPath.wstring()));
     if (reservation.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
       reservation.close();
       error->clear();
-      return {finalPath, partialPath, reportPath, reportPartialPath};
+      return {finalPath, partialPath};
     }
     if (!QFile::exists(QString::fromStdWString(partialPath.wstring()))) {
       *error = QStringLiteral("无法独占创建 XDC 暂存文件：%1")
@@ -241,17 +243,20 @@ RecordingPackageResult packageRecordingSession(const std::filesystem::path &sess
     return result;
   }
 
-  const SceneGazeExportResult gazeResult = writeSceneGazeCsv(sessionDirectory);
-  if (!gazeResult.ok) {
-    result.error = QStringLiteral("无法生成逐前视帧注视点 CSV：%1").arg(gazeResult.error);
-    return result;
+  const std::filesystem::path dataCsvPath = sessionDirectory / "data.csv";
+  std::error_code dataCsvError;
+  if (!std::filesystem::is_regular_file(dataCsvPath, dataCsvError) || dataCsvError) {
+    const SceneGazeExportResult gazeResult = writeSceneGazeCsv(sessionDirectory);
+    if (!gazeResult.ok) {
+      result.error = QStringLiteral("无法生成逐前视帧注视点 CSV：%1").arg(gazeResult.error);
+      return result;
+    }
   }
 
   QString reservationError;
   const PackagePaths paths =
       reserveUniquePackagePaths(sessionDirectory, &reservationError);
-  if (paths.finalPath.empty() || paths.partialPath.empty() ||
-      paths.reportPath.empty() || paths.reportPartialPath.empty()) {
+  if (paths.finalPath.empty() || paths.partialPath.empty()) {
     result.error = reservationError.isEmpty()
                        ? QStringLiteral("无法创建唯一的 XDC 文件名")
                        : reservationError;
@@ -277,45 +282,6 @@ RecordingPackageResult packageRecordingSession(const std::filesystem::path &sess
     return result;
   }
 
-  std::error_code copyError;
-  if (!std::filesystem::copy_file(sourceReport, paths.reportPartialPath,
-                                  std::filesystem::copy_options::none,
-                                  copyError) ||
-      copyError) {
-    result.error = QStringLiteral("无法保存校准映射报告：%1")
-                       .arg(QString::fromStdString(copyError.message()));
-    return result;
-  }
-  PartialFileGuard reportPartialGuard(paths.reportPartialPath);
-  if (!syncFileDurably(paths.reportPartialPath, &syncError)) {
-    result.error = QStringLiteral("校准映射报告未能持久化到磁盘：%1")
-                       .arg(QString::fromStdString(syncError.message()));
-    return result;
-  }
-  if (!validateCalibrationReport(paths.reportPartialPath,
-                                 &reportValidationError)) {
-    result.error = reportValidationError;
-    return result;
-  }
-  std::error_code reportRenameError;
-  if (!renameDurably(paths.reportPartialPath, paths.reportPath,
-                     &reportRenameError)) {
-    result.error = QStringLiteral("无法完成校准映射报告保存：%1")
-                       .arg(QString::fromStdString(reportRenameError.message()));
-    return result;
-  }
-  reportPartialGuard.release();
-  FinalFileGuard reportGuard(paths.reportPath);
-  if (!syncFileDurably(paths.reportPath, &syncError)) {
-    result.error = QStringLiteral("最终校准映射报告未能持久化到磁盘：%1")
-                       .arg(QString::fromStdString(syncError.message()));
-    return result;
-  }
-  if (!validateCalibrationReport(paths.reportPath, &reportValidationError)) {
-    result.error = reportValidationError;
-    return result;
-  }
-
   std::error_code renameError;
   if (!renameDurably(paths.partialPath, paths.finalPath, &renameError)) {
     result.error = QStringLiteral("无法完成 XDC 文件保存：%1")
@@ -336,10 +302,9 @@ RecordingPackageResult packageRecordingSession(const std::filesystem::path &sess
 
   result.ok = true;
   result.xdcPath = paths.finalPath;
-  result.reportPath = paths.reportPath;
+  result.reportPath.clear();
   result.outputDirectory = sessionDirectory;
   finalGuard.release();
-  reportGuard.release();
   result.warning = cleanupSessionIntermediates(sessionDirectory);
   result.retainedSessionPath.clear();
   return result;

@@ -58,6 +58,10 @@ std::filesystem::path createSession(QTemporaryDir &root, const QString &name,
             "1,9.980000,1,320.5,240.25,pupil_labs_geometry\n");
   writeFile(directory + "/right_eye_tracking.csv", "eye_sequence\n2\n");
   writeFile(directory + "/active_mapping.json", "{}");
+  writeFile(directory + "/calibration_report.json", "{\"model_id\":\"map_t6\"}");
+  writeFile(directory + "/quality_report.json", "{\"overall_grade\":\"PASS\"}");
+  writeFile(directory + "/quality_report.html", "<html><body>PASS</body></html>");
+  writeFile(directory + "/session_meta.json", "{\"kit\":\"pro-v1\"}");
   writeReport(directory + "/calibration_mapping_report.png");
   return std::filesystem::path(directory.toStdWString());
 }
@@ -66,39 +70,46 @@ void verifyPackagedSessionLayout(const std::filesystem::path &session,
                                  const etcap::RecordingPackageResult &result) {
   require(result.ok, "complete session must package");
   require(std::filesystem::exists(result.xdcPath), "final XDC must exist");
-  require(std::filesystem::exists(result.reportPath), "calibration report must exist");
+  require(result.reportPath.empty(), "calibration report must be packed inside XDC, not left loose");
   require(result.xdcPath.extension() == L".xdc", "final extension must be xdc");
   require(result.xdcPath.filename() == L"recording.xdc", "XDC must use the session name");
-  require(result.reportPath.filename() == L"recording-calibration-report.png",
-          "report must use the same recording stem");
   require(result.outputDirectory == session, "result must expose the completed output folder");
   require(result.xdcPath.parent_path() == session, "XDC must be inside the output folder");
   require(std::filesystem::is_directory(session), "completed output folder must remain");
   const QStringList outputFiles =
       QDir(QString::fromStdWString(session.wstring()))
           .entryList(QDir::Files | QDir::NoDotAndDotDot, QDir::Name);
-  require(outputFiles.size() == 3 && outputFiles.contains(QStringLiteral("data.csv")) &&
-              outputFiles.contains(QStringLiteral("recording.xdc")) &&
-              outputFiles.contains(QStringLiteral("recording-calibration-report.png")),
-          "completed folder root must contain XDC, data CSV, and calibration report without loose raw files");
+  require(outputFiles.size() == 1 && outputFiles.contains(QStringLiteral("recording.xdc")),
+          "completed folder root must contain ONLY the .xdc file");
   const std::filesystem::path rawDir = session / etcap::kRawStreamsDirectoryName;
   require(!std::filesystem::exists(rawDir),
           "raw subfolder must be cleaned up after XDC packaging succeeds");
-  QFile dataCsv(QString::fromStdWString((session / L"data.csv").wstring()));
-  require(dataCsv.open(QIODevice::ReadOnly), "data CSV must exist");
-  const QByteArray dataBytes = dataCsv.readAll();
-  require(dataBytes.count('\n') == 2 && dataBytes.contains("0,100,10"),
-          "data CSV must contain one row aligned to the scene frame");
   require(!std::filesystem::exists(session / L"Scene.mjpeg") &&
               !std::filesystem::exists(session / L"Left Eye.mjpeg") &&
               !std::filesystem::exists(session / L"Right Eye.mjpeg") &&
               !std::filesystem::exists(session / L"eye_tracking.csv") &&
               !std::filesystem::exists(session / L"right_eye_tracking.csv") &&
               !std::filesystem::exists(session / L"active_mapping.json") &&
-              !std::filesystem::exists(session / L"calibration_mapping_report.png"),
-          "raw streams and temporary intermediates must be removed once packed into XDC");
+              !std::filesystem::exists(session / L"calibration_mapping_report.png") &&
+              !std::filesystem::exists(session / L"data.csv") &&
+              !std::filesystem::exists(session / L"calibration_report.json") &&
+              !std::filesystem::exists(session / L"quality_report.html") &&
+              !std::filesystem::exists(session / L"quality_report.json") &&
+              !std::filesystem::exists(session / L"session_meta.json"),
+          "all raw streams and auxiliary files must be removed once packed into XDC");
   QString error;
   require(etcap::validateXdcArchive(result.xdcPath, &error), "final XDC must validate");
+  etcap::XdcArchive archive;
+  require(archive.open(result.xdcPath, &error), "final XDC must reopen cleanly");
+  const QByteArray dataBytes = archive.readEntry(QByteArrayLiteral("data.csv"), &error);
+  require(dataBytes.count('\n') == 2 && dataBytes.contains("0,100,10"),
+          "embedded data.csv must contain one row aligned to the scene frame");
+  require(archive.entrySize(QByteArrayLiteral("calibration_mapping_report.png")) > 0 &&
+              archive.entrySize(QByteArrayLiteral("calibration_report.json")) > 0 &&
+              archive.entrySize(QByteArrayLiteral("quality_report.html")) > 0 &&
+              archive.entrySize(QByteArrayLiteral("quality_report.json")) > 0 &&
+              archive.entrySize(QByteArrayLiteral("session_meta.json")) > 0,
+          "all auxiliary files must be readable from inside the XDC container");
 }
 
 void testPackagesIntoSixFileOutputDirectory() {
@@ -138,22 +149,18 @@ void testExistingNameSelectsSuffix() {
   writeFile(QString::fromStdWString((session / L"recording.xdc").wstring()), "existing");
   const etcap::RecordingPackageResult result = etcap::packageRecordingSession(session);
   require(result.ok, "session with colliding final name must package");
-  require(result.xdcPath.filename() == L"recording-1.xdc" &&
-              result.reportPath.filename() == L"recording-1-calibration-report.png",
-          "XDC collision must select the same deterministic suffix for both outputs");
+  require(result.xdcPath.filename() == L"recording1.xdc" && result.reportPath.empty(),
+          "XDC collision must select the next compact numeric suffix");
 }
 
 void testExistingReportNameSelectsSuffix() {
   QTemporaryDir root;
   require(root.isValid(), "temporary root must be valid");
   const std::filesystem::path session = createSession(root, QStringLiteral("recording"));
-  writeFile(QString::fromStdWString(
-                (session / L"recording-calibration-report.png").wstring()),
-            "existing");
   const etcap::RecordingPackageResult result = etcap::packageRecordingSession(session);
-  require(result.ok && result.xdcPath.filename() == L"recording-1.xdc" &&
-              result.reportPath.filename() == L"recording-1-calibration-report.png",
-          "report collision must select the same suffix for both outputs");
+  require(result.ok && result.xdcPath.filename() == L"recording.xdc" &&
+              result.reportPath.empty(),
+          "calibration report is embedded inside XDC so no separate report PNG is emitted");
 }
 
 void testExistingPartialNamesSelectSuffixWithoutOverwrite() {
@@ -164,9 +171,9 @@ void testExistingPartialNamesSelectSuffixWithoutOverwrite() {
       (session / L"recording.xdc.partial").wstring());
   writeFile(xdcPartial, "existing-xdc-partial");
   const etcap::RecordingPackageResult result = etcap::packageRecordingSession(session);
-  require(result.ok && result.xdcPath.filename() == L"recording-1.xdc" &&
-              result.reportPath.filename() == L"recording-1-calibration-report.png",
-          "claimed XDC partial must reserve the next shared suffix");
+  require(result.ok && result.xdcPath.filename() == L"recording1.xdc" &&
+              result.reportPath.empty(),
+          "claimed XDC partial must reserve the next compact numeric suffix");
   QFile existingPartial(xdcPartial);
   require(existingPartial.open(QIODevice::ReadOnly) &&
               existingPartial.readAll() == "existing-xdc-partial",

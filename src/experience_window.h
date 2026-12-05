@@ -76,6 +76,9 @@ public:
   [[nodiscard]] bool bannerFeedbackButtonVisibleForTest() const;
   [[nodiscard]] QRectF infoFeedbackButtonRectForTest() const;
   [[nodiscard]] QString actionFeedbackTextForTest() const;
+  void setSubjectIdForTest(const QString &subjectId);
+  [[nodiscard]] QString subjectIdForTest() const;
+  void suppressSubjectIdPromptForTest(bool suppress);
 
   [[nodiscard]] bool applicationLockedForTest() const noexcept;
   [[nodiscard]] QString applicationLicenseWarningTextForTest() const;

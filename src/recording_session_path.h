@@ -11,29 +11,48 @@ namespace etcap {
 
 enum class SessionOutputKind { Calibration, Recording };
 
-// Atomically claims a direct child of the shared output root. Start at the current
-// millisecond, then try other four-digit slots without changing the final kind suffix.
+[[nodiscard]] inline QString sanitizeSessionToken(const QString &raw) {
+  QString out;
+  out.reserve(raw.size());
+  for (const QChar ch : raw.trimmed()) {
+    if (ch.isSpace() || ch == QLatin1Char('-') || ch == QLatin1Char('/') ||
+        ch == QLatin1Char('\\') || ch == QLatin1Char(':') || ch == QLatin1Char('*') ||
+        ch == QLatin1Char('?') || ch == QLatin1Char('"') || ch == QLatin1Char('<') ||
+        ch == QLatin1Char('>') || ch == QLatin1Char('|')) {
+      continue;
+    }
+    out.append(ch);
+  }
+  return out;
+}
+
+// Atomically claims a direct child of the shared output root named:
+//   <device><yyyyMMddHHmmss><subjectId> (no hyphens).
+// Collisions within the same second append a compact numeric suffix (1, 2, ...).
 [[nodiscard]] inline std::filesystem::path makeUniqueSessionOutputPath(
     const std::filesystem::path &outputRoot, const QString &modelPrefix,
-    const QDateTime &startedAt, SessionOutputKind kind) {
+    const QDateTime &startedAt, SessionOutputKind kind,
+    const QString &subjectId = {}) {
+  Q_UNUSED(kind);
   if (!startedAt.isValid()) {
     return {};
   }
-  const QString timestamp = startedAt.toString(QStringLiteral("yyMMdd-HHmmss"));
-  const QLatin1Char type(kind == SessionOutputKind::Calibration ? 'c' : 'r');
-  constexpr std::uint32_t slotCount = 10000;
-  const auto firstSlot = static_cast<std::uint32_t>(startedAt.time().msec());
+  QString cleanPrefix = sanitizeSessionToken(modelPrefix);
+  if (cleanPrefix.isEmpty()) {
+    cleanPrefix = QStringLiteral("xdc");
+  }
+  const QString timestamp = startedAt.toString(QStringLiteral("yyyyMMddHHmmss"));
+  const QString cleanSubject = sanitizeSessionToken(subjectId);
+  const QString baseName = QStringLiteral("%1%2%3").arg(cleanPrefix, timestamp, cleanSubject);
+
   std::error_code rootError;
   std::filesystem::create_directories(outputRoot, rootError);
   if (rootError) {
     return {};
   }
-  for (std::uint32_t offset = 0; offset < slotCount; ++offset) {
-    const auto slot = (firstSlot + offset) % slotCount;
-    const QString name = QStringLiteral("%1-%2-%3-%4")
-                             .arg(modelPrefix, timestamp)
-                             .arg(slot, 4, 10, QLatin1Char('0'))
-                             .arg(type);
+  constexpr std::uint32_t kMaxSlots = 10000;
+  for (std::uint32_t offset = 0; offset < kMaxSlots; ++offset) {
+    const QString name = offset == 0 ? baseName : (baseName + QString::number(offset));
     const std::filesystem::path candidate = outputRoot / name.toStdWString();
     std::error_code error;
     const bool created = std::filesystem::create_directory(candidate, error);

@@ -1148,18 +1148,7 @@ int main(int argc, char **argv) {
     return 263;
   }
   window.setBinocularModeForTest(true);
-  window.clickAcquisitionAtForTest(QPointF(1119, 37));
-  processFor(100);
-  auto *confirmRecordingButton =
-      window.findChild<QPushButton *>(QStringLiteral("recordingConfirmButton"));
-  auto *recalibrateButton =
-      window.findChild<QPushButton *>(QStringLiteral("recordingRecalibrateButton"));
-  if (window.calibrationOverlayOpenForTest() || window.recordingForTest() ||
-      !window.recordingWearerConfirmationVisibleForTest() ||
-      confirmRecordingButton == nullptr || recalibrateButton == nullptr) {
-    return 53;
-  }
-  recalibrateButton->click();
+  window.clickAcquisitionAtForTest(QPointF(1119, 97));
   processFor(100);
   if (!window.calibrationOverlayOpenForTest()) {
     return 58;
@@ -1332,112 +1321,6 @@ int main(int argc, char **argv) {
   }
   window.clickAcquisitionAtForTest(QPointF(1119, 37));
   app.processEvents();
-  const QColor oldNotificationArea = sampledColor(606, 60);
-  const QColor interactiveNotificationBackgroundTop = sampledColor(370, 600);
-  const QColor interactiveNotificationBackgroundBottom = sampledColor(370, 626);
-  if (window.recordingForTest()) {
-    return 210;
-  }
-  if (!window.recordingWearerConfirmationVisibleForTest()) {
-    return 211;
-  }
-  if (window.recordingWearerConfirmationTextForTest() !=
-      QStringLiteral("校准完成，是否开始正式录制？")) {
-    return 212;
-  }
-  const QRectF diagnosticsRect = window.diagnosticsRectForTest();
-  const QRectF notificationRect = window.notificationBarRectForTest();
-  if (diagnosticsRect.top() != notificationRect.top() ||
-      diagnosticsRect.bottom() != 688.0 ||
-      notificationRect.bottom() != 632.0 ||
-      notificationRect.height() != 40.0) {
-    return 243;
-  }
-  if (interactiveNotificationBackgroundTop.red() < 80 ||
-      interactiveNotificationBackgroundTop.red() > 96 ||
-      interactiveNotificationBackgroundTop.green() < 20 ||
-      interactiveNotificationBackgroundTop.green() > 34 ||
-      interactiveNotificationBackgroundTop.blue() < 25 ||
-      interactiveNotificationBackgroundTop.blue() > 39) {
-    return 213;
-  }
-  if (interactiveNotificationBackgroundTop.red() <=
-      interactiveNotificationBackgroundTop.green() * 2) {
-    return 214;
-  }
-  const int flatBackgroundDelta =
-      std::abs(interactiveNotificationBackgroundTop.red() -
-               interactiveNotificationBackgroundBottom.red()) +
-      std::abs(interactiveNotificationBackgroundTop.green() -
-               interactiveNotificationBackgroundBottom.green()) +
-      std::abs(interactiveNotificationBackgroundTop.blue() -
-               interactiveNotificationBackgroundBottom.blue());
-  if (flatBackgroundDelta > 6) {
-    return 225;
-  }
-  if (oldNotificationArea.red() > 80 &&
-      oldNotificationArea.red() > oldNotificationArea.green() * 2) {
-    return 215;
-  }
-  if (confirmRecordingButton == nullptr || recalibrateButton == nullptr ||
-      !confirmRecordingButton->isVisible() || !recalibrateButton->isVisible() ||
-      confirmRecordingButton->focusPolicy() != Qt::StrongFocus ||
-      recalibrateButton->focusPolicy() != Qt::StrongFocus ||
-      confirmRecordingButton->text() != QStringLiteral("是") ||
-      recalibrateButton->text() != QStringLiteral("否") ||
-      confirmRecordingButton->accessibleName() != QStringLiteral("是") ||
-      recalibrateButton->accessibleName() != QStringLiteral("否") ||
-      !confirmRecordingButton->toolTip().isEmpty() ||
-      !recalibrateButton->toolTip().isEmpty() ||
-      confirmRecordingButton->accessibleDescription().isEmpty() ||
-      recalibrateButton->accessibleDescription().isEmpty()) {
-    return 221;
-  }
-  if (!saveGalleryScreenshot(QStringLiteral("08_recording_confirmation.png"))) {
-    return 296;
-  }
-  const auto buttonTextFits = [](const QPushButton *button) {
-    return QFontMetrics(button->font()).horizontalAdvance(button->text()) <=
-           button->width() - 20;
-  };
-  if (confirmRecordingButton->font().pixelSize() != 13 ||
-      recalibrateButton->font().pixelSize() != 13 ||
-      confirmRecordingButton->size() != QSize(56, 28) ||
-      recalibrateButton->size() != QSize(56, 28) ||
-      !buttonTextFits(confirmRecordingButton) || !buttonTextFits(recalibrateButton)) {
-    return 238;
-  }
-  window.resize(640, 390);
-  app.processEvents();
-  const qreal confirmationScale = std::min(640.0 / 1152.0, 390.0 / 700.0);
-  const QSize scaledButtonSize(qRound(56.0 * confirmationScale),
-                               qRound(28.0 * confirmationScale));
-  const int scaledFontPixelSize =
-      std::max(1, qRound(13.0 * confirmationScale));
-  const int scaledHorizontalPadding =
-      std::max(1, qRound(10.0 * confirmationScale));
-  const auto scaledButtonTextFits = [scaledHorizontalPadding](const QPushButton *button) {
-    return QFontMetrics(button->font()).horizontalAdvance(button->text()) <=
-           button->width() - 2 * scaledHorizontalPadding;
-  };
-  if (confirmRecordingButton->font().pixelSize() != scaledFontPixelSize ||
-      recalibrateButton->font().pixelSize() != scaledFontPixelSize ||
-      confirmRecordingButton->size() != scaledButtonSize ||
-      recalibrateButton->size() != scaledButtonSize ||
-      !scaledButtonTextFits(confirmRecordingButton) ||
-      !scaledButtonTextFits(recalibrateButton)) {
-    return 239;
-  }
-  window.resize(1152, 700);
-  app.processEvents();
-  if (confirmRecordingButton->font().pixelSize() != 13 ||
-      recalibrateButton->font().pixelSize() != 13 ||
-      confirmRecordingButton->size() != QSize(56, 28) ||
-      recalibrateButton->size() != QSize(56, 28)) {
-    return 240;
-  }
-  confirmRecordingButton->click();
-  app.processEvents();
   if (window.recordingWearerConfirmationVisibleForTest()) {
     return 216;
   }
@@ -1483,15 +1366,8 @@ int main(int argc, char **argv) {
   window.failNextRecordingStartForTest();
   window.clickAcquisitionAtForTest(QPointF(1119, 37));
   app.processEvents();
-  if (!window.recordingWearerConfirmationVisibleForTest() ||
-      !confirmRecordingButton->isVisible()) {
-    return 222;
-  }
-  confirmRecordingButton->click();
-  app.processEvents();
   if (window.recordingForTest() ||
       window.recordingWearerConfirmationVisibleForTest() ||
-      confirmRecordingButton->isVisible() ||
       window.statusNotificationTextForTest() !=
           QStringLiteral("无法创建录像文件，请检查保存位置后重试")) {
     return 223;
@@ -1600,21 +1476,12 @@ int main(int argc, char **argv) {
   }
   window.clickAcquisitionAtForTest(QPointF(1119, 37));
   app.processEvents();
-  if (!window.recordingWearerConfirmationVisibleForTest() || window.recordingForTest()) {
+  if (window.recordingWearerConfirmationVisibleForTest() || !window.recordingForTest()) {
     return 57;
   }
-  if (!recalibrateButton->isVisible()) {
-    return 224;
-  }
-  recalibrateButton->click();
-  processFor(100);
-  if (window.recordingWearerConfirmationVisibleForTest() ||
-      !window.calibrationOverlayOpenForTest() || window.recordingForTest() ||
-      window.activeCalibrationModelForTest() != QStringLiteral("未激活")) {
-    return 57;
-  }
-  window.closeCalibrationPreparationForTest();
-  if (window.activeCalibrationModelForTest() != QStringLiteral("未激活")) {
+  window.clickAcquisitionAtForTest(QPointF(1119, 37));
+  app.processEvents();
+  if (window.recordingForTest()) {
     return 59;
   }
   window.installCalibrationModelsForTest();
@@ -1858,8 +1725,14 @@ int main(int argc, char **argv) {
     }
   }
   {
+    etcap::ApplicationLicenseConfiguration liveLicenseConfig =
+        etcap::defaultApplicationLicenseConfiguration();
+    liveLicenseConfig.bypassLicenseCheck = true;
+    auto liveLicenseGuard =
+        std::make_shared<etcap::ApplicationLicenseGuard>(std::move(liveLicenseConfig));
     ExperienceWindow liveErrorWindow(false, nullptr, settingsFile, {},
-                                     functionalTestTime, licenseGuard);
+                                     functionalTestTime, liveLicenseGuard);
+    liveErrorWindow.selectHardwareKit(etcap::HardwareKit::ProV1, false);
     liveErrorWindow.setCameraDevicesForTest({});
     liveErrorWindow.setChannelSnapshotErrorForTest(
         0, QStringLiteral("Scene first-frame self-check timeout; re-enumerating..."));

@@ -2,6 +2,14 @@
 
 ## 2026-12-05
 
+### 录制流程精简、被试编号录入、新命名规范与单 XDC 封装
+- **取消校准后二次确认栏**：移除校准完成后的“校准完成，是否开始正式录制？[是]/[否]”底部确认条；点击右上角录制按钮在已校准状态下直接开始录制，若未校准（非原始流录制模式）点击录制则直接弹出校准准备引导动画。
+- **校准前录入被试编号**：在校准未激活时点击校准按钮，会先弹出深色主题「输入被试编号」输入框（自动过滤横杠与非法文件名字符），确认后再进入校准准备引导流程。
+- **导出命名规范更新**：会话目录与 `.xdc` 导出文件名统一调整为 `设备+时间(精确到秒)+被试编号`（无横杠分隔，如 `prov120261205172030001.xdc`；同秒多次导出追加无横杠数字序号）。
+- **单 `.xdc` 交付与内部全量附件打包**：录制封装改为先生成 `data.csv` 与质量报告后再执行打包；打包成功后目录内仅保留单个 `.xdc` 文件，其余 8 类辅助文件（`data.csv`、`calibration_mapping_report.png`、`calibration_report.json`、`calibration_samples.csv`、`calibration_result.json`、`quality_report.html`、`quality_report.json`、`session_meta.json`）均带 CRC-32 校验嵌入 `.xdc` 并记录于 `manifest.json["attachments"]`，磁盘临时散落文件自动清理（兼容旧版 `.xdc` 读取）。
+- **新增 XDC 内部解包工具**：新增 `scripts/unpack_xdc.py`，支持命令行查看 `.xdc` 清单并按 CRC-32 校验无损解包其中的全部内嵌附件与数据。
+- **单元测试更新**：更新 `recording_analysis_writer_tests`、`recording_packager_tests`、`experience_window_tests` 覆盖上述 4 项功能与单 XDC 打包回读校验，并修复 `experience_window_tests` 末尾 `liveErrorWindow` 复用已锁定许可实例导致的空指针崩溃。
+
 ### 轻量日志系统、崩溃检测与一键问题反馈打包
 - 新增轻量日志模块（`src/app_logger.h` / `src/app_logger.cpp`），在程序启动最早阶段通过 `qInstallMessageHandler` 接管全部 Qt 日志输出，同时通过纯 C++ 回调桥接 DirectShow 原生后端日志（不引入第三方重型日志库，保持非 Qt 工具零依赖）。
 - 每次启动在 `%LOCALAPPDATA%\XDCLAB\XDCLAB Eye Tracking\logs\` 新建独立日志文件，单文件达 5 MB 自动按分片滚动并保留最近 20 个文件，每次写入实时落盘防丢失。
