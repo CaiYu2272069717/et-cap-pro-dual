@@ -76,6 +76,7 @@
 #include <QtWidgets/QColorDialog>
 #include <QtWidgets/QComboBox>
 #include <QtWidgets/QDialog>
+#include <QtWidgets/QGraphicsDropShadowEffect>
 #include <QtWidgets/QHBoxLayout>
 #include <QtWidgets/QLabel>
 #include <QtWidgets/QLineEdit>
@@ -508,7 +509,7 @@ void drawSettingsLabel(QPainter &painter, const QRectF &rect,
 }
 
 QString softwareInformationText() {
-  return QStringLiteral("XDCLAB Eye Tracking Pro V1 特供版");
+  return QStringLiteral("XDCLAB Eye Tracking Pro 特供版");
 }
 
 class CanvasPage : public QWidget {
@@ -3359,16 +3360,29 @@ private:
         observeEyeChannelHardwareConnection();
       }
       if (!cameraDevices_.empty()) {
+        bool hasLiteScene = false;
+        int liteEyeCount = 0;
         QStringList ids;
         for (const auto &dev : cameraDevices_) {
+          if (dev.vid == etcap::kLiteSceneCameraVid && dev.pid == etcap::kLiteSceneCameraPid) {
+            hasLiteScene = true;
+          }
+          if (dev.vid == etcap::kLiteEyeCameraVid && dev.pid == etcap::kLiteEyeCameraPid) {
+            ++liteEyeCount;
+          }
           ids.push_back(QStringLiteral("%1:%2")
                             .arg(dev.vid, 4, 16, QLatin1Char('0'))
                             .arg(dev.pid, 4, 16, QLatin1Char('0'))
                             .toUpper());
         }
-        discoveryFeedback_ = QStringLiteral("已检测到 %1 路相机 (%2)，请插齐 Pro 或 Lite 眼镜的全部摄像头")
-                                 .arg(cameraDevices_.size())
-                                 .arg(ids.join(QStringLiteral(", ")));
+        if (hasLiteScene && liteEyeCount == 1 && preferredBinocularMode_) {
+          discoveryFeedback_ =
+              QStringLiteral("检测到 1 路 Lite 近眼相机，可在相机设置中关闭「双目模式」以单目连接");
+        } else {
+          discoveryFeedback_ = QStringLiteral("已检测到 %1 路相机 (%2)，请插齐 Pro 或 Lite 眼镜的全部摄像头")
+                                   .arg(cameraDevices_.size())
+                                   .arg(ids.join(QStringLiteral(", ")));
+        }
       } else {
         discoveryFeedback_ = QStringLiteral("等待设备连接，请插好 Pro 或 Lite 眼镜的所有摄像头");
       }
@@ -3937,11 +3951,33 @@ private:
   }
 
   void setBinocularMode(bool enabled) {
+    // Before any kit pipeline starts (and when not pinned to Pro V1 or running in demo mode),
+    // allow toggling the preferred binocular mode so a single-eye 3-USB Lite kit can connect.
+    const bool waitingForAutoDetectKit =
+        !demoMode_ && !capturePipelineStarted_ && !hardwareKitPinnedByUser_;
+    if (waitingForAutoDetectKit) {
+      if (preferredBinocularMode_ == enabled) {
+        return;
+      }
+      preferredBinocularMode_ = enabled;
+      binocularMode_ = activeHardwareKit_ != etcap::HardwareKit::ProV1 && preferredBinocularMode_;
+      if (!settingsPersistenceDisabledForTest_) {
+        applicationSettings()->setValue(QString::fromLatin1(kBinocularModeSetting),
+                                        preferredBinocularMode_);
+      }
+      setStickyActionFeedback(preferredBinocularMode_
+                                  ? QStringLiteral("双目模式已开启，正在重新检测设备…")
+                                  : QStringLiteral("已切换为单近眼模式，正在重新检测设备…"));
+      beginBackgroundDeviceRefresh(true);
+      refreshStatus();
+      update();
+      return;
+    }
     if (binocularMode_ == enabled) {
       return;
     }
     if (enabled && activeHardwareKit_ == etcap::HardwareKit::ProV1) {
-      actionFeedback_ = QStringLiteral("Pro V1 仅配备单右眼相机，不支持双目模式");
+      actionFeedback_ = QStringLiteral("Pro 仅配备单右眼相机，不支持双目模式");
       update();
       return;
     }
@@ -4768,7 +4804,7 @@ private:
       eyeChannelAutoAssignmentSession_.markManualOverride();
       eyeChannelAutoAssignmentFinished_ = true;
       eyeChannelAutoAssignmentStatus_ =
-          QStringLiteral("Pro V1 套件 (单右眼 240fps) · 点击切换套件");
+          QStringLiteral("Pro 套件 (单右眼 240fps) · 点击切换套件");
       return;
     }
     QString fingerprint = liteNearEyeHardwareFingerprint(driverDevices_);
@@ -6288,7 +6324,7 @@ private:
         painter, imageRect, visibleViewport, sourceSize,
         mappedGazeTrail_.sourcePoints(), mappedGazeTrail_.generation(),
         &mappedGazeHeatmapCache_, mappedGazeTrail_.currentRawPoint(),
-        1.0, gazeColor_);
+        1.0, gazeColor_, mappedGazeTrail_.sampleFreshness());
   }
 
   void drawCameraCard(QPainter &painter) {
@@ -6778,8 +6814,13 @@ private:
     painter.restore();
     // Order from top to bottom: 双目模式 -> 前视相机 -> 近眼相机（左） -> 近眼相机（右）
     const bool isProV1 = activeHardwareKit_ == etcap::HardwareKit::ProV1;
+    const bool waitingForAutoDetectKit =
+        !demoMode_ && !capturePipelineStarted_ && !hardwareKitPinnedByUser_;
+    const bool binocularToggleEnabled = !isProV1 || waitingForAutoDetectKit;
+    const bool binocularToggleChecked =
+        waitingForAutoDetectKit ? preferredBinocularMode_ : (isProV1 ? false : binocularMode_);
     drawSettingsToggle(painter, top + 52, QStringLiteral("双目模式"),
-                       isProV1 ? false : binocularMode_, !isProV1);
+                       binocularToggleChecked, binocularToggleEnabled);
     drawDeviceSelectionRow(painter, top + 91, QStringLiteral("前视相机"),
                            CameraRole::Scene);
     if (isProV1) {
@@ -7064,11 +7105,20 @@ private:
           setGazeColor(QColor::fromRgb(
               kGazeColorPresets[static_cast<std::size_t>(swatchIndex)]));
         } else {
-          const QColor picked = QColorDialog::getColor(
-              gazeColor_, this, QStringLiteral("选择注视点颜色"),
-              QColorDialog::DontUseNativeDialog);
-          if (picked.isValid()) {
-            setGazeColor(picked);
+          QColorDialog colorDialog(gazeColor_, this);
+          colorDialog.setWindowTitle(QStringLiteral("选择注视点颜色"));
+          colorDialog.setOption(QColorDialog::DontUseNativeDialog, true);
+          colorDialog.setStyleSheet(QStringLiteral(
+              "QColorDialog, QWidget{background-color:#1c1c20;color:#ececf0;}"
+              "QLineEdit, QSpinBox{background-color:#2a2a30;color:#f5f5f7;border:1px solid #44444d;padding:2px 6px;border-radius:3px;}"
+              "QPushButton{background-color:#2d2d34;color:#f2f2f5;border:1px solid #4b4b54;padding:5px 14px;border-radius:3px;}"
+              "QPushButton:hover{background-color:#3b3b44;}"
+              "QPushButton:default{background-color:#c22f36;border:none;color:#ffffff;}"));
+          if (colorDialog.exec() == QDialog::Accepted) {
+            const QColor picked = colorDialog.selectedColor();
+            if (picked.isValid()) {
+              setGazeColor(picked);
+            }
           }
         }
         refreshStatus();
@@ -7103,7 +7153,10 @@ private:
     if (panel_ == Panel::Device) {
       // Order: top+52 双目模式, top+91 前视相机, top+130 近眼左, top+169 近眼右
       if (QRectF(805, top + 52, 268, 39).contains(point)) {
-        setBinocularMode(!binocularMode_);
+        const bool waitingForAutoDetectKit =
+            !demoMode_ && !capturePipelineStarted_ && !hardwareKitPinnedByUser_;
+        setBinocularMode(waitingForAutoDetectKit ? !preferredBinocularMode_
+                                                 : !binocularMode_);
         return true;
       }
       if (QRectF(805, top + 91, 268, 39).contains(point)) {
@@ -7403,14 +7456,19 @@ private:
 
     SubjectIdPromptDialog dialog(this);
     dialog.setWindowTitle(QStringLiteral("被试编号 - XDCLAB Eye Tracking"));
-    dialog.setFixedWidth(556);
+    dialog.setFixedWidth(576);
 
     auto *outerLayout = new QVBoxLayout(&dialog);
-    outerLayout->setContentsMargins(0, 0, 0, 0);
+    outerLayout->setContentsMargins(10, 10, 10, 14);
     outerLayout->setSpacing(0);
 
     auto *card = new QWidget(&dialog);
     card->setObjectName(QStringLiteral("subjectCard"));
+    auto *shadow = new QGraphicsDropShadowEffect(card);
+    shadow->setBlurRadius(22);
+    shadow->setOffset(0, 6);
+    shadow->setColor(QColor(0, 0, 0, 165));
+    card->setGraphicsEffect(shadow);
     card->setStyleSheet(QStringLiteral(
         "QWidget#subjectCard{"
         "  background-color:#2b2b2e;"
@@ -7501,6 +7559,7 @@ private:
     auto *input = new QLineEdit(card);
     input->setObjectName(QStringLiteral("subjectInput"));
     input->setFixedHeight(40);
+    input->setPlaceholderText(QStringLiteral("例如：001 或 S01"));
     input->setText(currentSubjectId_);
     input->selectAll();
 

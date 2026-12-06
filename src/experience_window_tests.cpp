@@ -453,7 +453,7 @@ int main(int argc, char **argv) {
   window.show();
   app.processEvents();
   if (window.softwareVersionForTest() !=
-          QStringLiteral("XDCLAB Eye Tracking Pro V1 特供版") ||
+          QStringLiteral("XDCLAB Eye Tracking Pro 特供版") ||
       !window.deviceActionVisibleForTest() || window.infoModelSelectionVisibleForTest() ||
       window.binocularMappingMethodForTest() != QStringLiteral("融合二次")) {
     qWarning() << "unexpected initial mapping method"
@@ -1407,7 +1407,7 @@ int main(int argc, char **argv) {
     }
   }
   if (window.softwareVersionForTest() !=
-      QStringLiteral("XDCLAB Eye Tracking Pro V1 特供版")) {
+      QStringLiteral("XDCLAB Eye Tracking Pro 特供版")) {
     return 284;
   }
   if (!saveGalleryScreenshot(QStringLiteral("11_information.png"))) {

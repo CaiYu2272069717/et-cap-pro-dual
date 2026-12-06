@@ -305,6 +305,23 @@ inline const CameraDeviceInfo *cameraDeviceForSpec(const std::vector<CameraDevic
       return bestScene;
     }
   }
+  // When Scene is in automatic 3-USB Lite mode, strictly prefer the exact Lite scene module
+  // (10BB:2B08) so an unrelated external HD USB webcam on a lower bus cannot preempt it.
+  if (spec.label == "Scene" && spec.hardwareKit == HardwareKit::ThreeUsbLite &&
+      spec.dshowDevicePath.empty() &&
+      spec.bus == 0 && spec.address == 0 && spec.serial.empty()) {
+    for (const CameraDeviceInfo &device : devices) {
+      if (device.vid == kLiteSceneCameraVid && device.pid == kLiteSceneCameraPid) {
+        const bool excluded =
+            std::find(spec.excludedDevices.begin(), spec.excludedDevices.end(),
+                      std::pair<int, int>{device.bus, device.address}) !=
+            spec.excludedDevices.end();
+        if (!excluded) {
+          return &device;
+        }
+      }
+    }
+  }
   std::vector<const CameraDeviceInfo *> matches;
   for (const CameraDeviceInfo &device : devices) {
     if (cameraDeviceMatchesSpec(device, spec)) {

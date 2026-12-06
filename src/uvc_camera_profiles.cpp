@@ -380,7 +380,7 @@ const char *hardwareKitDisplayName(HardwareKit kit) {
   case HardwareKit::ThreeUsbLite:
     return "3-USB Lite (10BB/0C45)";
   case HardwareKit::ProV1:
-    return "Pro V1 (0EDC/0BDE · Right Eye)";
+    return "Pro (0EDC/0BDE · Right Eye)";
   case HardwareKit::OneToThreePro:
     return "Pro V2 (0BDE · 240fps)";
   case HardwareKit::Generic:

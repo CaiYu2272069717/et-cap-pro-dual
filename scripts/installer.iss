@@ -5,7 +5,7 @@
   #define OutputDir "..\dist"
 #endif
 #ifndef OutputBase
-  #define OutputBase "XDCLAB-ProV1-Special-Setup-20261205"
+  #define OutputBase "XDCLAB-Pro-Special-Setup-20261206"
 #endif
 #ifndef IconFile
   #define IconFile "..\resources\icons\app_icon.ico"
@@ -13,11 +13,11 @@
 
 [Setup]
 AppId={{3B9E7A42-9C14-4F82-B81D-7E3A54C91F02}
-AppName=XDCLAB Eye Tracking Pro V1
-AppVersion=1.0.20261205
+AppName=XDCLAB Eye Tracking Pro
+AppVersion=1.0.20261206
 AppPublisher=XDCLAB / ZJU Eye Tracking
-DefaultDirName={autopf}\XDCLAB Eye Tracking Pro V1
-DefaultGroupName=XDCLAB Eye Tracking Pro V1
+DefaultDirName={autopf}\XDCLAB Eye Tracking Pro
+DefaultGroupName=XDCLAB Eye Tracking Pro
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
@@ -37,17 +37,17 @@ RestartApplications=no
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "Create a desktop shortcut (XDCLAB Eye Tracking Pro V1)"; GroupDescription: "Shortcuts:"
+Name: "desktopicon"; Description: "Create a desktop shortcut (XDCLAB Eye Tracking Pro)"; GroupDescription: "Shortcuts:"
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autodesktop}\XDCLAB Eye Tracking Pro V1"; Filename: "{app}\app\et_cap_qt.exe"; WorkingDir: "{app}\app"; IconFilename: "{app}\app\et_cap_qt.exe"; Tasks: desktopicon
-Name: "{group}\XDCLAB Eye Tracking Pro V1"; Filename: "{app}\app\et_cap_qt.exe"; WorkingDir: "{app}\app"; IconFilename: "{app}\app\et_cap_qt.exe"
+Name: "{autodesktop}\XDCLAB Eye Tracking Pro"; Filename: "{app}\app\et_cap_qt.exe"; WorkingDir: "{app}\app"; IconFilename: "{app}\app\et_cap_qt.exe"; Tasks: desktopicon
+Name: "{group}\XDCLAB Eye Tracking Pro"; Filename: "{app}\app\et_cap_qt.exe"; WorkingDir: "{app}\app"; IconFilename: "{app}\app\et_cap_qt.exe"
 Name: "{group}\Environment Self-Check"; Filename: "{app}\环境自检.bat"; WorkingDir: "{app}"
 Name: "{group}\User Guide"; Filename: "{app}\使用说明.txt"; WorkingDir: "{app}"
-Name: "{group}\Uninstall XDCLAB Eye Tracking Pro V1"; Filename: "{uninstallexe}"
+Name: "{group}\Uninstall XDCLAB Eye Tracking Pro"; Filename: "{uninstallexe}"
 
 [Run]
-Filename: "{app}\app\et_cap_qt.exe"; WorkingDir: "{app}\app"; Description: "Launch XDCLAB Eye Tracking Pro V1"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\app\et_cap_qt.exe"; WorkingDir: "{app}\app"; Description: "Launch XDCLAB Eye Tracking Pro"; Flags: nowait postinstall skipifsilent

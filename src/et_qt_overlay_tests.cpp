@@ -171,6 +171,17 @@ void testOrganicHeatmapKeepsCurrentCenterDeepest() {
           rest, 102, nullptr, rest.back(), 1.0, etcap::defaultOrganicGazeColor());
       canvas.save(QDir(previewDir).filePath(QStringLiteral("preview_rest_white.png")));
     }
+    // 3. Stationary white ring on bright sky background (verifies Tobii drop shadow visibility)
+    {
+      QImage canvas(420, 320, QImage::Format_ARGB32);
+      canvas.fill(QColor(236, 241, 248));
+      QPainter p(&canvas);
+      const std::vector<QPointF> rest = {QPointF(210.0, 160.0)};
+      etcap::drawMappedOrganicGazeHeatmap(
+          p, QRectF(0, 0, 420, 320), QRectF(0, 0, 420, 320), QSize(420, 320),
+          rest, 103, nullptr, rest.back(), 1.0, etcap::defaultOrganicGazeColor());
+      canvas.save(QDir(previewDir).filePath(QStringLiteral("preview_rest_white_on_bright.png")));
+    }
   }
 
   etcap::OrganicGazeHeatmapCache cache;
@@ -236,6 +247,49 @@ void testOrganicHeatmapKeepsCurrentCenterDeepest() {
       &cache, std::nullopt, 1.0, QColor(42, 230, 247));
   require(cache.buildCount() == 3,
           "changing the gaze ring color must invalidate the rendered overlay cache");
+
+  // Verify Tobii-style drop shadow keeps the default white ring legible on bright sky backgrounds.
+  {
+    const QColor brightSky(236, 241, 248);
+    QImage brightCanvas(240, 240, QImage::Format_ARGB32);
+    brightCanvas.fill(brightSky);
+    QPainter bp(&brightCanvas);
+    etcap::drawMappedOrganicGazeHeatmap(
+        bp, QRectF(0.0, 0.0, 240.0, 240.0), QRectF(0.0, 0.0, 240.0, 240.0),
+        brightCanvas.size(), {QPointF(120.0, 120.0)}, 99, nullptr,
+        std::nullopt, 1.0, etcap::defaultOrganicGazeColor());
+    int maxDarkContrast = 0;
+    for (int y = 70; y <= 170; ++y) {
+      for (int x = 70; x <= 170; ++x) {
+        const QColor px = brightCanvas.pixelColor(x, y);
+        const int delta = std::max({brightSky.red() - px.red(),
+                                    brightSky.green() - px.green(),
+                                    brightSky.blue() - px.blue()});
+        maxDarkContrast = std::max(maxDarkContrast, delta);
+      }
+    }
+    require(maxDarkContrast >= 40,
+            "default white hollow ring must include a dark drop shadow for bright-scene contrast");
+  }
+
+  // Verify historical comet wake decays smoothly as sample freshness drops toward 0.
+  {
+    QImage agedImage(image.size(), QImage::Format_ARGB32);
+    agedImage.fill(Qt::transparent);
+    QPainter ap(&agedImage);
+    etcap::drawMappedOrganicGazeHeatmap(
+        ap, QRectF(0.0, 0.0, 320.0, 200.0), QRectF(0.0, 0.0, 320.0, 200.0),
+        agedImage.size(), points, 100, nullptr, std::nullopt, 1.0, limeYellow,
+        {0.05F, 0.08F, 1.0F});
+    int agedTailMaxAlpha = 0;
+    for (int x = 35; x <= 75; ++x) {
+      for (int y = 75; y <= 125; ++y) {
+        agedTailMaxAlpha = std::max(agedTailMaxAlpha, agedImage.pixelColor(x, y).alpha());
+      }
+    }
+    require(agedTailMaxAlpha < tailMaxAlpha / 2,
+            "aging trail samples must smoothly fade out before 400 ms eviction");
+  }
 }
 
 void testOrganicHeatmapWorstCaseFitsFrameBudget() {
@@ -703,6 +757,24 @@ void testAutomaticHardwareKitSelection() {
   dshowSpec.dshowDevicePath = "@device:pnp:LITE-EYE-1";
   require(etcap::cameraDeviceMatchesSpec(liteEye1, dshowSpec),
           "DirectShow device path matching must be case-insensitive and ignore @device:pnp: prefix");
+
+  // External USB HD webcam on a lower USB bus must NOT steal 3-USB Lite's exact Scene (10BB:2B08).
+  etcap::CameraDeviceInfo externalWebcam{"Logitech HD Webcam", "", 0x046D, 0x0825, 1, 1, "ext-webcam"};
+  externalWebcam.hardwareKit = HardwareKit::Unknown;
+  externalWebcam.mjpgProfiles.push_back(etcap::CameraStreamProfile{1920, 1080, 30, 30, false});
+  etcap::CameraDeviceInfo liteSceneHigherBus{"", "", 0x10BB, 0x2B08, 3, 8, "lite-scene"};
+  liteSceneHigherBus.hardwareKit = HardwareKit::ThreeUsbLite;
+  liteSceneHigherBus.mjpgProfiles.push_back(etcap::CameraStreamProfile{1920, 1080, 30, 30, false});
+  CameraSpec liteSceneSpec;
+  liteSceneSpec.label = "Scene";
+  liteSceneSpec.hardwareKit = HardwareKit::ThreeUsbLite;
+  liteSceneSpec.vid = 0x10BB;
+  liteSceneSpec.pid = 0x2B08;
+  const etcap::CameraDeviceInfo *pickedLiteScene =
+      etcap::cameraDeviceForSpec({externalWebcam, liteSceneHigherBus}, liteSceneSpec);
+  require(pickedLiteScene != nullptr && pickedLiteScene->vid == 0x10BB &&
+              pickedLiteScene->pid == 0x2B08,
+          "3-USB Lite automatic Scene matching must prefer exact 10BB:2B08 over external USB webcams");
 }
 
 void testNearEyePupilOverlayPenCompensatesForDownscale() {

@@ -129,6 +129,22 @@ public:
     return points;
   }
 
+  [[nodiscard]] std::vector<float> sampleFreshness() const {
+    std::vector<float> freshness;
+    freshness.reserve(samples_.size());
+    if (samples_.empty()) {
+      return freshness;
+    }
+    const std::int64_t latestTimestamp = samples_.back().timestampMs;
+    const float duration =
+        static_cast<float>(std::max<std::int64_t>(1, kOrganicGazeTrailDurationMs));
+    for (const OrganicGazeTrailSample &sample : samples_) {
+      const std::int64_t ageMs = std::max<std::int64_t>(0, latestTimestamp - sample.timestampMs);
+      freshness.push_back(std::clamp(1.0F - static_cast<float>(ageMs) / duration, 0.0F, 1.0F));
+    }
+    return freshness;
+  }
+
 private:
   std::deque<OrganicGazeTrailSample> samples_;
   QPointF filteredPoint_;
@@ -142,6 +158,7 @@ struct MetaballCenter {
   QPointF sourcePoint;
   QPointF displayPoint;
   float progress = 0.0F;
+  float freshness = 1.0F;
 };
 
 [[nodiscard]] inline float smoothstep(float low, float high, float value) {
@@ -168,12 +185,19 @@ struct MetaballCenter {
 
 [[nodiscard]] inline std::vector<MetaballCenter> interpolatedCenters(
     const QRectF &imageRect, const QSize &sourceSize,
-    const std::vector<QPointF> &sourcePoints) {
+    const std::vector<QPointF> &sourcePoints,
+    const std::vector<float> &sampleFreshness = {}) {
+  const bool useFreshness = sampleFreshness.size() == sourcePoints.size();
   std::vector<QPointF> control;
+  std::vector<float> controlFresh;
   control.reserve(sourcePoints.size());
-  for (const QPointF &point : sourcePoints) {
+  controlFresh.reserve(sourcePoints.size());
+  for (std::size_t i = 0; i < sourcePoints.size(); ++i) {
+    const QPointF &point = sourcePoints[i];
     if (std::isfinite(point.x()) && std::isfinite(point.y())) {
       control.push_back(point);
+      controlFresh.push_back(
+          useFreshness ? std::clamp(sampleFreshness[i], 0.0F, 1.0F) : 1.0F);
     }
   }
   if (control.empty()) {
@@ -182,7 +206,7 @@ struct MetaballCenter {
   if (control.size() == 1) {
     return {{control.front(),
              projectSourcePoint(imageRect, sourceSize, control.front()),
-             1.0F}};
+             1.0F, controlFresh.front()}};
   }
 
   std::vector<qreal> cumulative(control.size(), 0.0);
@@ -196,7 +220,7 @@ struct MetaballCenter {
   if (totalLength <= 1.0e-6) {
     return {{control.back(),
              projectSourcePoint(imageRect, sourceSize, control.back()),
-             1.0F}};
+             1.0F, controlFresh.back()}};
   }
 
   std::vector<float> progress(control.size(), 0.0F);
@@ -209,7 +233,7 @@ struct MetaballCenter {
   result.push_back(
       {control.front(),
        projectSourcePoint(imageRect, sourceSize, control.front()),
-       progress.front()});
+       progress.front(), controlFresh.front()});
   for (std::size_t index = 1; index < control.size(); ++index) {
     const QPointF start = control[index - 1];
     const QPointF end = control[index];
@@ -228,9 +252,14 @@ struct MetaballCenter {
           progress[index - 1] +
           (progress[index] - progress[index - 1]) *
               static_cast<float>(fraction);
+      const float fresh =
+          controlFresh[index - 1] +
+          (controlFresh[index] - controlFresh[index - 1]) *
+              static_cast<float>(fraction);
       result.push_back(
           {sourcePoint,
-           projectSourcePoint(imageRect, sourceSize, sourcePoint), along});
+           projectSourcePoint(imageRect, sourceSize, sourcePoint), along,
+           fresh});
     }
   }
   return result;
@@ -315,7 +344,8 @@ inline void drawMappedOrganicGazeHeatmap(
     OrganicGazeHeatmapCache *cache = nullptr,
     const std::optional<QPointF> &currentSourcePoint = std::nullopt,
     qreal opacity = 1.0,
-    const QColor &gazeColor = defaultOrganicGazeColor()) {
+    const QColor &gazeColor = defaultOrganicGazeColor(),
+    const std::vector<float> &sampleFreshness = {}) {
   if (imageRect.isEmpty() || visibleViewport.isEmpty() ||
       sourceSize.width() <= 0 || sourceSize.height() <= 0 ||
       sourcePoints.empty() || !std::isfinite(opacity) || opacity <= 0.0) {
@@ -367,7 +397,7 @@ inline void drawMappedOrganicGazeHeatmap(
   using organic_gaze_detail::MetaballCenter;
   const std::vector<MetaballCenter> centers =
       organic_gaze_detail::interpolatedCenters(
-          imageRect, sourceSize, sourcePoints);
+          imageRect, sourceSize, sourcePoints, sampleFreshness);
   if (centers.empty()) {
     return;
   }
@@ -382,17 +412,12 @@ inline void drawMappedOrganicGazeHeatmap(
     maximumX = std::max(maximumX, center.displayPoint.x());
     maximumY = std::max(maximumY, center.displayPoint.y());
   }
-  const QPointF heatDisplayPoint =
-      organic_gaze_detail::projectSourcePoint(
-          imageRect, sourceSize, heatSourcePoint);
-  minimumX = std::min(minimumX, heatDisplayPoint.x());
-  minimumY = std::min(minimumY, heatDisplayPoint.y());
-  maximumX = std::max(maximumX, heatDisplayPoint.x());
-  maximumY = std::max(maximumY, heatDisplayPoint.y());
 
+  // Expanded padding keeps comet outer glow free of rectangular ROI edge clipping
+  // while remaining tightly bounded around active gaze samples.
   const qreal padding =
       std::ceil((kOrganicGazeHeadRadiusPx +
-                 kOrganicGazeEdgeSoftnessPx * 4.2 + 18.0) *
+                 kOrganicGazeEdgeSoftnessPx * 5.6 + 24.0) *
                 displayScale);
   const QRectF effectBounds(
       QPointF(minimumX - padding, minimumY - padding),
@@ -430,17 +455,22 @@ inline void drawMappedOrganicGazeHeatmap(
         (center.displayPoint.y() - roi.top()) * rasterScaleY);
   }
 
-  // Compute display-space motion length to distinguish crisp resting rings
-  // from dynamic teardrop/comet trails.
+  // Compute display-space motion length and historical freshness so trails decay
+  // smoothly to zero during fixation instead of popping out abruptly at 400 ms.
   qreal displayMotionLength = 0.0;
+  float historicalFreshness = 0.0F;
   for (std::size_t i = 1; i < centers.size(); ++i) {
     displayMotionLength +=
         std::hypot(centers[i].displayPoint.x() - centers[i - 1].displayPoint.x(),
                    centers[i].displayPoint.y() - centers[i - 1].displayPoint.y());
+    historicalFreshness = std::max(historicalFreshness, centers[i - 1].freshness);
   }
-  const float motionFactor = organic_gaze_detail::smoothstep(
-      4.0F, 48.0F, static_cast<float>(displayMotionLength));
-  const bool hasMotionTrail = centers.size() > 1 && displayMotionLength > 2.0;
+  const float motionFactor =
+      organic_gaze_detail::smoothstep(4.0F, 48.0F,
+                                      static_cast<float>(displayMotionLength)) *
+      organic_gaze_detail::smoothstep(0.02F, 0.35F, historicalFreshness);
+  const bool hasMotionTrail =
+      centers.size() > 1 && displayMotionLength > 2.0 && historicalFreshness > 0.02F;
 
   // Motion direction at the head (points forward toward where the eye moved).
   QPointF headForwardDir(1.0, 0.0);
@@ -456,13 +486,19 @@ inline void drawMappedOrganicGazeHeatmap(
   }
 
   // Two coupled organic fields:
-  //   1) bubbleField: head + recent half of trail -> keeps a refined organic
-  //      teardrop/oval hollow bubble rather than an overly long sausage.
-  //   2) cometField : full historical wake -> fans out softly behind the bubble
-  //      with directional fade-out and ecological blending into the scene.
+  //   1) bubbleField: full-res head + recent trail -> crisp hollow ring contour.
+  //   2) cometHalf  : half-res low-frequency ecological wake -> ~4x fewer exp() ops
+  //                   on the UI thread with smooth bilinear upsampling after blur.
   cv::Mat1f bubbleField(rasterSize.height(), rasterSize.width(), 0.0F);
-  cv::Mat1f cometNearSeed(rasterSize.height(), rasterSize.width(), 0.0F);
-  cv::Mat1f cometFarSeed(rasterSize.height(), rasterSize.width(), 0.0F);
+  const int cometCols = std::max(1, (rasterSize.width() + 1) / 2);
+  const int cometRows = std::max(1, (rasterSize.height() + 1) / 2);
+  const qreal cometScaleX =
+      static_cast<qreal>(cometCols) / static_cast<qreal>(rasterSize.width());
+  const qreal cometScaleY =
+      static_cast<qreal>(cometRows) / static_cast<qreal>(rasterSize.height());
+  const qreal cometScale = (cometScaleX + cometScaleY) * 0.5;
+  cv::Mat1f cometNearSeedHalf(cometRows, cometCols, 0.0F);
+  cv::Mat1f cometFarSeedHalf(cometRows, cometCols, 0.0F);
 
   const qreal headRadiusPx = kOrganicGazeHeadRadiusPx * displayScale * rasterScale;
   for (std::size_t index = 0; index < centers.size(); ++index) {
@@ -484,14 +520,18 @@ inline void drawMappedOrganicGazeHeatmap(
     const QPointF normal(-tangent.y(), tangent.x());
 
     const qreal progress = std::clamp<qreal>(center.progress, 0.0, 1.0);
+    const float freshness = std::clamp(center.freshness, 0.0F, 1.0F);
     const qreal spatialWobble =
         1.0 + 0.042 * std::sin(center.sourcePoint.x() * 0.021 +
                                center.sourcePoint.y() * 0.015);
 
     // 1) Main hollow bubble envelope: head + recent 55% of motion creates a
-    //    natural organic oval/teardrop shape when moving, and a delicate ring at rest.
+    //    natural organic oval/teardrop shape when moving, and relaxes smoothly at rest.
+    const bool isHead = (index + 1 == centers.size());
+    const float bubbleFresh =
+        isHead ? 1.0F : organic_gaze_detail::smoothstep(0.05F, 0.45F, freshness);
     const bool contributesToBubble =
-        !hasMotionTrail || progress >= 0.45 || index + 1 == centers.size();
+        isHead || (hasMotionTrail && progress >= 0.45 && bubbleFresh > 0.01F);
     if (contributesToBubble) {
       const qreal localBubbleP =
           hasMotionTrail ? std::clamp((progress - 0.45) / 0.55, 0.0, 1.0) : 1.0;
@@ -504,7 +544,7 @@ inline void drawMappedOrganicGazeHeatmap(
       const qreal sigmaPerp = std::max<qreal>(
           1.2, baseSigma * (0.97 - 0.05 * motionFactor));
       const qreal kernelExtent =
-          std::ceil(3.6 * std::max(sigmaParallel, sigmaPerp));
+          std::ceil(3.4 * std::max(sigmaParallel, sigmaPerp));
       const int firstRow = std::clamp(
           static_cast<int>(std::floor(rasterCenter.y() - kernelExtent)),
           0, bubbleField.rows);
@@ -527,53 +567,62 @@ inline void drawMappedOrganicGazeHeatmap(
           const qreal par = dx * tangent.x() + dy * tangent.y();
           const qreal perp = dx * normal.x() + dy * normal.y();
           const float k = static_cast<float>(
-              std::exp(-(par * par * inv2SigParSq + perp * perp * inv2SigPerpSq)));
+              std::exp(-(par * par * inv2SigParSq + perp * perp * inv2SigPerpSq))) *
+              bubbleFresh;
           bRow[column] = 1.0F - (1.0F - bRow[column]) * (1.0F - k);
         }
       }
     }
 
-    // 2) Directional comet wake: older samples fan wider and fade exponentially
-    //    behind the moving ring for a lush, ecological glowing tail.
-    if (hasMotionTrail && progress < 0.96) {
+    // 2) Directional comet wake (half-res): older samples fan wider and decay
+    //    smoothly over both arc progress and sample age.
+    if (hasMotionTrail && progress < 0.96 && freshness > 0.01F) {
       const float recency = static_cast<float>(std::pow(progress, 0.85));
       const float tailBoost = static_cast<float>(std::pow(1.0 - progress, 0.55));
-      const float wakeIntensity = (0.28F + 0.72F * recency) * (0.45F + 0.55F * tailBoost);
+      const float timeDecay =
+          organic_gaze_detail::smoothstep(0.0F, 0.55F, freshness);
+      const float wakeIntensity =
+          (0.28F + 0.72F * recency) * (0.45F + 0.55F * tailBoost) * timeDecay;
 
-      // Shift wake center slightly backward along -tangent so the glow trails behind the rim.
-      const QPointF wakeCenter =
-          rasterCenter - tangent * (headRadiusPx * 0.28 * (1.0 - 0.5 * progress));
+      const QPointF wakeCenter(
+          (rasterCenter.x() - tangent.x() * (headRadiusPx * 0.24 * (1.0 - 0.5 * progress))) *
+              cometScaleX,
+          (rasterCenter.y() - tangent.y() * (headRadiusPx * 0.24 * (1.0 - 0.5 * progress))) *
+              cometScaleY);
       const qreal nearRadius =
           organic_gaze_detail::radiusAtProgress(0.35 + 0.65 * progress) *
-          displayScale * rasterScale;
-      const qreal nearSigPar = std::max<qreal>(2.0, nearRadius * 0.78);
-      const qreal nearSigPerp = std::max<qreal>(2.0, nearRadius * (0.58 + 0.24 * (1.0 - progress)));
-      const qreal farSigPar = std::max<qreal>(3.0, nearRadius * (1.18 + 0.35 * (1.0 - progress)));
-      const qreal farSigPerp = std::max<qreal>(3.0, nearRadius * (0.90 + 0.42 * (1.0 - progress)));
+          displayScale * rasterScale * cometScale;
+      const qreal nearSigPar = std::max<qreal>(1.2, nearRadius * 0.72);
+      const qreal nearSigPerp =
+          std::max<qreal>(1.2, nearRadius * (0.54 + 0.20 * (1.0 - progress)));
+      const qreal farSigPar =
+          std::max<qreal>(1.8, nearRadius * (0.98 + 0.24 * (1.0 - progress)));
+      const qreal farSigPerp =
+          std::max<qreal>(1.8, nearRadius * (0.76 + 0.28 * (1.0 - progress)));
 
-      const qreal extent = std::ceil(3.0 * std::max(farSigPar, farSigPerp));
+      const qreal extent = std::ceil(2.8 * std::max(farSigPar, farSigPerp));
       const int firstRow = std::clamp(
           static_cast<int>(std::floor(wakeCenter.y() - extent)),
-          0, cometFarSeed.rows);
+          0, cometFarSeedHalf.rows);
       const int lastRow = std::clamp(
           static_cast<int>(std::ceil(wakeCenter.y() + extent)) + 1,
-          0, cometFarSeed.rows);
+          0, cometFarSeedHalf.rows);
       const int firstColumn = std::clamp(
           static_cast<int>(std::floor(wakeCenter.x() - extent)),
-          0, cometFarSeed.cols);
+          0, cometFarSeedHalf.cols);
       const int lastColumn = std::clamp(
           static_cast<int>(std::ceil(wakeCenter.x() + extent)) + 1,
-          0, cometFarSeed.cols);
+          0, cometFarSeedHalf.cols);
       const qreal invNearPar = 0.5 / (nearSigPar * nearSigPar);
       const qreal invNearPerp = 0.5 / (nearSigPerp * nearSigPerp);
       const qreal invFarPar = 0.5 / (farSigPar * farSigPar);
       const qreal invFarPerp = 0.5 / (farSigPerp * farSigPerp);
-      const float nearWeight = wakeIntensity * (0.40F + 0.60F * recency);
-      const float farWeight = wakeIntensity * 0.78F;
+      const float nearWeight = wakeIntensity * (0.42F + 0.58F * recency);
+      const float farWeight = wakeIntensity * 0.74F;
 
       for (int row = firstRow; row < lastRow; ++row) {
-        float *nRow = cometNearSeed.ptr<float>(row);
-        float *fRow = cometFarSeed.ptr<float>(row);
+        float *nRow = cometNearSeedHalf.ptr<float>(row);
+        float *fRow = cometFarSeedHalf.ptr<float>(row);
         const qreal dy = row - wakeCenter.y();
         for (int column = firstColumn; column < lastColumn; ++column) {
           const qreal dx = column - wakeCenter.x();
@@ -600,7 +649,7 @@ inline void drawMappedOrganicGazeHeatmap(
                    geometrySigma);
 
   // Build signed distance field to the organic bubble contour (d == 0 is the ring),
-  // then apply sub-pixel Gaussian smoothing to eliminate binary quantization jaggies.
+  // with smooth Gaussian filtering to eliminate diagonal quantization faceting.
   cv::Mat1b core;
   cv::compare(bubbleField, 0.43F, core, cv::CMP_GE);
   cv::Mat1b outsideCore;
@@ -609,20 +658,24 @@ inline void drawMappedOrganicGazeHeatmap(
   cv::Mat1f outside;
   cv::distanceTransform(core, inside, cv::DIST_L2, 5);
   cv::distanceTransform(outsideCore, outside, cv::DIST_L2, 5);
+  const float pixelUnit = static_cast<float>(std::max<qreal>(0.65, rasterScale));
+  const double sdfSigma = std::max(1.1, 1.45 * static_cast<double>(pixelUnit));
   cv::Mat1f signedDistance = inside - outside;
-  cv::GaussianBlur(signedDistance, signedDistance, cv::Size(), 0.85, 0.85);
+  cv::GaussianBlur(signedDistance, signedDistance, cv::Size(), sdfSigma, sdfSigma);
 
   // Delicate, refined stroke when stationary; slightly tapered & lush crescent rear when moving.
-  const float pixelUnit = static_cast<float>(std::max<qreal>(0.65, rasterScale));
-  const float restRimHalfWidth = 1.15F * pixelUnit;
+  const float restRimHalfWidth = 1.25F * pixelUnit;
   const float movingRearRimHalfWidth = 2.65F * pixelUnit;
   const float innerCutWidth = 1.85F * pixelUnit;
   const float outerGlowWidth = 4.2F * pixelUnit;
+  const float shadowInteriorCutWidth = innerCutWidth * 1.45F;
 
   const QPointF headRasterCenter = rasterCenters.back();
   cv::Mat1f ringCore(bubbleField.rows, bubbleField.cols);
   cv::Mat1f outerHaloSeed(bubbleField.rows, bubbleField.cols);
+  cv::Mat1f shadowSeed(bubbleField.rows, bubbleField.cols);
   cv::Mat1f hollowGuard(bubbleField.rows, bubbleField.cols);
+  cv::Mat1f shadowInteriorGuard(bubbleField.rows, bubbleField.cols);
 
   const float headDirX = static_cast<float>(headForwardDir.x());
   const float headDirY = static_cast<float>(headForwardDir.y());
@@ -633,13 +686,14 @@ inline void drawMappedOrganicGazeHeatmap(
     const float *distanceRow = signedDistance.ptr<float>(row);
     float *ringRow = ringCore.ptr<float>(row);
     float *haloRow = outerHaloSeed.ptr<float>(row);
+    float *shadowRow = shadowSeed.ptr<float>(row);
     float *guardRow = hollowGuard.ptr<float>(row);
+    float *shGuardRow = shadowInteriorGuard.ptr<float>(row);
     const float ry = static_cast<float>(row) - headCenterY;
     for (int column = 0; column < bubbleField.cols; ++column) {
       const float d = distanceRow[column];
       const float rx = static_cast<float>(column) - headCenterX;
 
-      // Directional alignment around the bubble: +1 at leading edge, -1 at trailing rear.
       float trailingSide = 0.0F;
       if (hasMotionTrail) {
         const float rLen = std::hypot(rx, ry);
@@ -650,53 +704,84 @@ inline void drawMappedOrganicGazeHeatmap(
       }
       const float rearGlowFactor = motionFactor * std::pow(trailingSide, 1.35F);
 
-      // Crystal-clear hollow center: rapidly fades to zero inside the ring.
       const float insideDepth = std::max(0.0F, d);
       const float innerAttenuation =
           std::exp(-0.5F * (insideDepth / innerCutWidth) *
                    (insideDepth / innerCutWidth));
       guardRow[column] = innerAttenuation;
+      shGuardRow[column] =
+          std::exp(-0.5F * (insideDepth / shadowInteriorCutWidth) *
+                   (insideDepth / shadowInteriorCutWidth));
 
-      // Fine organic contour stroke:
-      //  - At rest / leading edge: delicate 1.15 px crisp luminous ring.
-      //  - At trailing edge during movement: gently thickens into a soft crescent glow.
       const float localHalfWidth =
           restRimHalfWidth + (movingRearRimHalfWidth - restRimHalfWidth) * rearGlowFactor;
-      // Bias trailing crescent slightly outward (negative d) so inner edge stays sharp.
       const float dShifted = d + 0.55F * rearGlowFactor * pixelUnit;
       const float normDist = std::clamp(dShifted / localHalfWidth, -24.0F, 24.0F);
       const float organicAngleMod =
-          0.93F + 0.07F * std::sin(rx * 0.09F - ry * 0.07F);
+          0.94F + 0.06F * std::sin(rx * 0.09F - ry * 0.07F);
       ringRow[column] =
           std::exp(-0.5F * normDist * normDist) * organicAngleMod *
           (0.95F + 0.05F * (1.0F - rearGlowFactor * 0.25F));
 
-      // Ecological soft bloom hugging the exterior of the ring (stronger on trailing rear).
-      const float localGlowWidth = outerGlowWidth * (1.0F + 0.90F * rearGlowFactor);
+      const float localGlowWidth = outerGlowWidth * (1.0F + 0.85F * rearGlowFactor);
       const float outerNorm =
           std::clamp((d + 0.6F * pixelUnit) / localGlowWidth, -24.0F, 24.0F);
       haloRow[column] =
           std::exp(-0.5F * outerNorm * outerNorm) * innerAttenuation *
-          (0.70F + 0.60F * rearGlowFactor);
+          (0.68F + 0.55F * rearGlowFactor);
+
+      // Tobii-style soft dark drop shadow seed hugging the hollow contour so
+      // bright/white rings remain clearly legible over daylight skies & documents.
+      const float shadowHalfWidth =
+          (restRimHalfWidth + 1.35F * pixelUnit) +
+          (movingRearRimHalfWidth - restRimHalfWidth) * 0.55F * rearGlowFactor;
+      const float shadowNorm = std::clamp(dShifted / shadowHalfWidth, -24.0F, 24.0F);
+      shadowRow[column] = std::exp(-0.5F * shadowNorm * shadowNorm);
     }
   }
+
+  // Offset a copy of shadowSeed slightly downward (+1.4 px) for floating depth.
+  const int shadowShiftY = std::max(1, qRound(1.4 * static_cast<double>(pixelUnit)));
+  cv::Mat1f shadowCombined(bubbleField.rows, bubbleField.cols, 0.0F);
+  for (int row = 0; row < bubbleField.rows; ++row) {
+    const float *srcRow = shadowSeed.ptr<float>(row);
+    const float *shiftedSrcRow =
+        row >= shadowShiftY ? shadowSeed.ptr<float>(row - shadowShiftY) : nullptr;
+    float *dstRow = shadowCombined.ptr<float>(row);
+    for (int col = 0; col < bubbleField.cols; ++col) {
+      const float base = srcRow[col] * 0.82F;
+      const float shifted = shiftedSrcRow != nullptr ? shiftedSrcRow[col] : 0.0F;
+      dstRow[col] = std::max(base, shifted);
+    }
+  }
+  cv::Mat1f shadowBlur;
+  const double shadowBlurSigma = std::max(1.2, 2.6 * static_cast<double>(pixelUnit));
+  cv::GaussianBlur(shadowCombined, shadowBlur, cv::Size(), shadowBlurSigma, shadowBlurSigma);
 
   cv::Mat1f outerHalo;
   cv::GaussianBlur(
       outerHaloSeed, outerHalo, cv::Size(),
-      std::max(0.7, 3.4 * pixelUnit),
-      std::max(0.7, 3.4 * pixelUnit));
+      std::max(0.7, 3.2 * static_cast<double>(pixelUnit)),
+      std::max(0.7, 3.2 * static_cast<double>(pixelUnit)));
   cv::Mat1f cometNear;
   cv::Mat1f cometFar;
   if (hasMotionTrail) {
+    cv::Mat1f cometNearHalf;
+    cv::Mat1f cometFarHalf;
     cv::GaussianBlur(
-        cometNearSeed, cometNear, cv::Size(),
-        std::max(0.8, 4.2 * pixelUnit),
-        std::max(0.8, 4.2 * pixelUnit));
+        cometNearSeedHalf, cometNearHalf, cv::Size(),
+        std::max(0.6, 4.0 * static_cast<double>(pixelUnit) * cometScale),
+        std::max(0.6, 4.0 * static_cast<double>(pixelUnit) * cometScale));
     cv::GaussianBlur(
-        cometFarSeed, cometFar, cv::Size(),
-        std::max(1.2, 10.5 * pixelUnit),
-        std::max(1.2, 10.5 * pixelUnit));
+        cometFarSeedHalf, cometFarHalf, cv::Size(),
+        std::max(0.9, 8.2 * static_cast<double>(pixelUnit) * cometScale),
+        std::max(0.9, 8.2 * static_cast<double>(pixelUnit) * cometScale));
+    cv::resize(cometNearHalf, cometNear,
+               cv::Size(bubbleField.cols, bubbleField.rows), 0.0, 0.0,
+               cv::INTER_LINEAR);
+    cv::resize(cometFarHalf, cometFar,
+               cv::Size(bubbleField.cols, bubbleField.rows), 0.0, 0.0,
+               cv::INTER_LINEAR);
   } else {
     cometNear = cv::Mat1f::zeros(bubbleField.rows, bubbleField.cols);
     cometFar = cv::Mat1f::zeros(bubbleField.rows, bubbleField.cols);
@@ -707,6 +792,9 @@ inline void drawMappedOrganicGazeHeatmap(
   const float baseB = static_cast<float>(resolvedColor.blue());
   const float effectiveOpacity =
       static_cast<float>(std::clamp(opacity, 0.0, 1.0));
+  constexpr float kShadowR = 8.0F;
+  constexpr float kShadowG = 10.0F;
+  constexpr float kShadowB = 14.0F;
 
   QImage overlay(rasterSize, QImage::Format_ARGB32);
   overlay.fill(Qt::transparent);
@@ -718,32 +806,46 @@ inline void drawMappedOrganicGazeHeatmap(
     const float *nearRow = cometNear.ptr<float>(row);
     const float *farRow = cometFar.ptr<float>(row);
     const float *guardRow = hollowGuard.ptr<float>(row);
+    const float *shRow = shadowBlur.ptr<float>(row);
+    const float *shGuardRow = shadowInteriorGuard.ptr<float>(row);
     for (int column = 0; column < overlay.width(); ++column) {
       const float rVal = std::clamp(ringRow[column], 0.0F, 1.0F);
       const float guard = guardRow[column];
       const float hVal = haloRow[column] * (0.06F + 0.94F * guard);
-      // Keep the entire bubble interior crystal clear while the comet wake flows freely outside.
       const float nearTail = nearRow[column] * (0.04F + 0.96F * guard);
       const float farTail = farRow[column] * (0.05F + 0.95F * guard);
 
-      const float alpha = std::clamp(
-          (0.96F * rVal + 0.26F * hVal + 0.44F * nearTail + 0.38F * farTail) *
+      const float fgAlpha = std::clamp(
+          (0.96F * rVal + 0.25F * hVal + 0.44F * nearTail + 0.36F * farTail) *
               effectiveOpacity,
           0.0F, static_cast<float>(kOrganicGazeMaximumAlpha));
-      const int alphaByte =
-          std::clamp(qRound(alpha * 255.0F), 0, 255);
+      const float shadowAlpha = std::clamp(
+          shRow[column] * (0.04F + 0.96F * shGuardRow[column]) * 0.56F *
+              effectiveOpacity,
+          0.0F, 0.54F);
+
+      // Porter-Duff source-over: luminous colored ring OVER soft dark drop shadow.
+      const float invFg = 1.0F - fgAlpha;
+      const float outAlpha = std::clamp(fgAlpha + shadowAlpha * invFg, 0.0F, 0.94F);
+      const int alphaByte = std::clamp(qRound(outAlpha * 255.0F), 0, 255);
       if (alphaByte <= 0) {
         pixelRow[column] = 0;
         continue;
       }
-      // Subtle luminous core along the delicate ring ridge; pure user hue in halo and comet tail.
       const float highlight = std::clamp(rVal * 0.14F, 0.0F, 0.14F);
+      const float fgR = baseR + (255.0F - baseR) * highlight;
+      const float fgG = baseG + (255.0F - baseG) * highlight;
+      const float fgB = baseB + (255.0F - baseB) * highlight;
+      const float safeAlpha = std::max(outAlpha, 1.0e-6F);
       const int red = std::clamp(
-          qRound(baseR + (255.0F - baseR) * highlight), 0, 255);
+          qRound((fgR * fgAlpha + kShadowR * shadowAlpha * invFg) / safeAlpha),
+          0, 255);
       const int green = std::clamp(
-          qRound(baseG + (255.0F - baseG) * highlight), 0, 255);
+          qRound((fgG * fgAlpha + kShadowG * shadowAlpha * invFg) / safeAlpha),
+          0, 255);
       const int blue = std::clamp(
-          qRound(baseB + (255.0F - baseB) * highlight), 0, 255);
+          qRound((fgB * fgAlpha + kShadowB * shadowAlpha * invFg) / safeAlpha),
+          0, 255);
       pixelRow[column] = qRgba(red, green, blue, alphaByte);
     }
   }

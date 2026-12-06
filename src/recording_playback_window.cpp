@@ -806,7 +806,8 @@ void RecordingPlaybackWindow::paintEvent(QPaintEvent *event) {
           impl_->gazeTrail.generation(),
           &impl_->gazeHeatmapCache,
           impl_->gazeTrail.currentRawPoint(),
-          1.0, impl_->gazeColor);
+          1.0, impl_->gazeColor,
+          impl_->gazeTrail.sampleFreshness());
     }
   }
 
