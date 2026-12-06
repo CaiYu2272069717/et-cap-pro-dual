@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-12-06
+
+### Tobii 风格注视光圈增强、3-USB Lite 兼容修复与文案统一
+- **Tobii 风格带阴影空心彗星光圈（`src/organic_gaze_overlay.h`）**：
+  - 新增柔和暗色投影层（Porter-Duff `source-over` 合成并保持中心透明），显著提升默认柔白圆环在浅色天空/亮背景下的可读性（实测浅色背景对比差值由 `9/255` 提升至 `65/255`）。
+  - 新增采样时间新鲜度 `OrganicGazeTrail::sampleFreshness()`，凝视停顿后拖尾在 `400 ms` 内平滑消散并回弹为正圆，消除 `400 ms` 处的突兀闪没。
+  - 扩大 ROI 边距消除快速眼跳边缘裁切，增强 SDF 轮廓平滑消除斜角折线感，并将低频彗星外晕改为半分辨率计算（单帧 `exp` 计算量降低约 62%）。
+- **注视点颜色自定义与高保真弹窗体验优化（`src/experience_window.cpp`、`src/recording_playback_window.cpp`）**：
+  - 在设置面板提供 5 个预设色块与深色主题自定义取色器（持久化并实时同步至回放页）。
+  - 升级被试编号输入弹窗为高保真无边框卡片，补充占位提示与卡片投影。
+- **3-USB Lite 自动识别与边界 Bug 修复（`src/camera_selection_policy.h`、`src/experience_window.cpp`）**：
+  - 支持 Pro 与 3-USB Lite 自动识别（Pro 优先、已连套件粘性保持）并集成 `assets/xdc_lite_lraspp.onnx` 眼动分割模型。
+  - 修复外接高清 USB 摄像头在更小总线号下抢占 3-USB Lite 前视 `10BB:2B08` 的问题。
+  - 修复未连接设备前「双目模式」开关因默认 `Pro` 状态被置灰导致单眼 Lite 无法切换连接的死锁，并增加单眼 Lite 引导提示。
+- **命名去 `v1` 统一与诊断/测试完善**：
+  - 导出前缀统一为 `Pro` / `Lite`，同步清理界面信息面板、套件提示及打包脚本中的 `Pro V1` 残留，补充 DirectShow 非 MJPG 视频子类型诊断日志。
+  - 新增亮背景暗影对比度、时间衰减拖尾与 Lite 前视防抢占回归单测，归档测试报告至 `docs/test_reports/2026-12-06_桌面端更新与Tobii注视样式测试报告.md`。
+
 ## 2026-12-05
 
 ### 录制流程精简、被试编号录入、新命名规范与单 XDC 封装
