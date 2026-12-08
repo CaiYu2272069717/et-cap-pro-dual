@@ -349,15 +349,23 @@ public:
 
   void updateGazeTrailForCurrentFrame(double timeSeconds) {
     if (!frame.scene.valid || frame.scene.image.isNull() ||
-        !frame.tracking.mappedGazeValid ||
         !std::isfinite(timeSeconds) || timeSeconds < 0.0) {
       gazeTrail.clear();
       gazeHeatmapCache.clear();
       return;
     }
+    const std::int64_t timeMs =
+        static_cast<std::int64_t>(std::llround(timeSeconds * 1000.0));
+    if (!frame.tracking.mappedGazeValid) {
+      gazeTrail.advanceMissingGaze(timeMs);
+      if (gazeTrail.empty()) {
+        gazeHeatmapCache.clear();
+      }
+      return;
+    }
     (void)gazeTrail.update(
         frame.tracking.mappedGazePoint,
-        static_cast<std::int64_t>(std::llround(timeSeconds * 1000.0)),
+        timeMs,
         frame.scene.image.size());
   }
 
@@ -798,16 +806,21 @@ void RecordingPlaybackWindow::paintEvent(QPaintEvent *event) {
   painter.fillRect(layout.scene, QColor("#050506"));
   if (impl_->frame.scene.valid && !impl_->frame.scene.image.isNull()) {
     const QRectF sceneImageRect = drawCenterCroppedImage(painter, layout.scene, impl_->frame.scene.image);
-    if (impl_->frame.tracking.mappedGazeValid) {
-      drawMappedOrganicGazeHeatmap(
-          painter, sceneImageRect, layout.scene,
-          impl_->frame.scene.image.size(),
-          impl_->gazeTrail.sourcePoints(),
-          impl_->gazeTrail.generation(),
-          &impl_->gazeHeatmapCache,
-          impl_->gazeTrail.currentRawPoint(),
-          1.0, impl_->gazeColor,
-          impl_->gazeTrail.sampleFreshness());
+    if (!impl_->gazeTrail.empty()) {
+      const std::int64_t currentMs =
+          static_cast<std::int64_t>(std::llround(impl_->currentTimeSeconds * 1000.0));
+      const qreal fadeOpacity = impl_->gazeTrail.displayOpacityAt(currentMs);
+      if (fadeOpacity > 0.0) {
+        drawMappedOrganicGazeHeatmap(
+            painter, sceneImageRect, layout.scene,
+            impl_->frame.scene.image.size(),
+            impl_->gazeTrail.sourcePoints(),
+            impl_->gazeTrail.generation(),
+            &impl_->gazeHeatmapCache,
+            impl_->gazeTrail.currentRawPoint(),
+            fadeOpacity, impl_->gazeColor,
+            impl_->gazeTrail.sampleFreshness(currentMs));
+      }
     }
   }
 

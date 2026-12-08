@@ -126,6 +126,8 @@ std::vector<etcap::CameraDeviceInfo> enumerateDirectShowCameraDevices() {
               return std::tie(a.vid, a.pid, pathA) < std::tie(b.vid, b.pid, pathB);
             });
   int address = 1;
+  std::string filteredSignature;
+  std::vector<QString> filteredWarnings;
   for (const auto &dev : nativeDevices) {
     if (dev.devicePath.empty() ||
         (!result.empty() &&
@@ -138,12 +140,15 @@ std::vector<etcap::CameraDeviceInfo> enumerateDirectShowCameraDevices() {
     // so alternate scene camera batches can be matched by capability or chosen manually.
     if (!knownGlasses && !hasMjpg) {
       if (!dev.probeError.empty()) {
-        qCWarning(kCameraLog).noquote()
-            << QStringLiteral("Filtered out DirectShow device %1:%2 \"%3\" (knownGlasses=0, mjpg=0, probeErr=%4)")
-                   .arg(dev.vid, 4, 16, QLatin1Char('0'))
-                   .arg(dev.pid, 4, 16, QLatin1Char('0'))
-                   .arg(QString::fromStdString(dev.friendlyName),
-                        QString::fromStdString(dev.probeError));
+        const QString msg =
+            QStringLiteral("Filtered out DirectShow device %1:%2 \"%3\" (knownGlasses=0, mjpg=0, probeErr=%4)")
+                .arg(dev.vid, 4, 16, QLatin1Char('0'))
+                .arg(dev.pid, 4, 16, QLatin1Char('0'))
+                .arg(QString::fromStdString(dev.friendlyName),
+                     QString::fromStdString(dev.probeError));
+        filteredSignature += msg.toStdString();
+        filteredSignature.push_back('\n');
+        filteredWarnings.push_back(msg);
       }
       continue;
     }
@@ -175,6 +180,17 @@ std::vector<etcap::CameraDeviceInfo> enumerateDirectShowCameraDevices() {
       }
     }
     result.push_back(std::move(info));
+  }
+  {
+    static std::mutex s_filteredLogMutex;
+    static std::string s_lastFilteredSig;
+    std::lock_guard<std::mutex> lock(s_filteredLogMutex);
+    if (filteredSignature != s_lastFilteredSig) {
+      s_lastFilteredSig = filteredSignature;
+      for (const QString &msg : filteredWarnings) {
+        qCWarning(kCameraLog).noquote() << msg;
+      }
+    }
   }
 #endif
   return result;

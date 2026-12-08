@@ -612,6 +612,10 @@ QRectF bannerFeedbackButtonRect() {
   return QRectF(802, 598, 76, 28);
 }
 
+QRectF bannerRestoreDriverButtonRect() {
+  return QRectF(802, 598, 108, 28);
+}
+
 QRectF infoFeedbackButtonRect(int panelTop) {
   return QRectF(819, panelTop + 162, 240, 32);
 }
@@ -1692,6 +1696,13 @@ public:
     state.insert(QStringLiteral("discovery_feedback"), discoveryFeedback_);
     state.insert(QStringLiteral("action_feedback"), actionFeedback_);
     state.insert(QStringLiteral("binocular_mode"), binocularMode_);
+    if (!legacyLibusbBlockingDevices_.isEmpty()) {
+      QJsonArray legacyArr;
+      for (const QString &item : legacyLibusbBlockingDevices_) {
+        legacyArr.append(item);
+      }
+      state.insert(QStringLiteral("legacy_libusb_blocking_devices"), legacyArr);
+    }
 
     if (!lastRecordingQualityStats_.empty()) {
       QJsonArray statsJson;
@@ -2606,7 +2617,7 @@ protected:
         infoFeedbackButtonRect(panelTop(Panel::Info)).contains(point);
     const bool nextBannerFeedbackHovered =
         bannerFeedbackButtonVisible() &&
-        bannerFeedbackButtonRect().contains(point);
+        activeBannerButtonRect().contains(point);
     if (next != hoveredAction_ || nextHoverValid != hoverValid_ ||
         nextSaveLocationHovered != saveLocationHovered_ ||
         nextGazeColorHovered != gazeColorHovered_ ||
@@ -2652,8 +2663,12 @@ protected:
       return;
     }
     if (bannerFeedbackButtonVisible() &&
-        bannerFeedbackButtonRect().contains(point)) {
-      exportDiagnosticFeedbackInteractive(false);
+        activeBannerButtonRect().contains(point)) {
+      if (legacyDriverRestoreNeeded()) {
+        runOneClickRestoreUvcDriver();
+      } else {
+        exportDiagnosticFeedbackInteractive(false);
+      }
       return;
     }
     if (handlePanelClick(point)) {
@@ -2798,11 +2813,110 @@ private:
            stickyActionFeedbackElapsed_.elapsed() < kStickyActionFeedbackDurationMs;
   }
 
+  [[nodiscard]] bool legacyDriverRestoreNeeded() const {
+    return !capturePipelineStarted_ && !legacyLibusbBlockingDevices_.isEmpty();
+  }
+
+  [[nodiscard]] QRectF activeBannerButtonRect() const {
+    return legacyDriverRestoreNeeded() ? bannerRestoreDriverButtonRect()
+                                       : bannerFeedbackButtonRect();
+  }
+
   [[nodiscard]] bool bannerFeedbackButtonVisible() const {
     return !demoMode_ && !recording_ && !recordingWearerConfirmationPending_ &&
            panel_ == Panel::None && renderedPanel_ == Panel::None &&
            pendingPanel_ == Panel::None && !banner_.isEmpty() &&
            !transientNotificationActive();
+  }
+
+  void runOneClickRestoreUvcDriver() {
+    qCInfo(kAppLog).noquote()
+        << QStringLiteral("User clicked in-app one-click UVC driver restore (blocked=%1)")
+               .arg(legacyLibusbBlockingDevices_.join(QStringLiteral(", ")));
+    const std::filesystem::path script = etcap::findRestoreUvcDriverScript();
+    QString launchError;
+    if (!etcap::launchRestoreUvcDriverScript(script, &launchError)) {
+      qCWarning(kAppLog).noquote()
+          << QStringLiteral("In-app UVC driver restore launch failed: %1").arg(launchError);
+      setStickyActionFeedback(launchError);
+      QMessageBox::warning(
+          this, QStringLiteral("无法自动启动驱动恢复工具"),
+          QStringLiteral("%1\n\n你也可以手动处理：打开「设备管理器」→ 展开「libusbK USB Devices」"
+                         "→ 右键卸载眼镜摄像头设备并勾选“尝试删除此设备的驱动程序”→ 重新插拔 USB。")
+              .arg(launchError));
+      update();
+      return;
+    }
+    setStickyActionFeedback(
+        QStringLiteral("已启动原生驱动恢复工具，请在管理员窗口完成后重新插拔眼镜 USB"));
+    update();
+  }
+
+  void maybePromptLegacyDriverRestore() {
+    if (legacyDriverPromptShown_ || !legacyDriverRestoreNeeded() ||
+        demoMode_ || driverGuidanceDialogsSuppressedForTest_ || !isVisible()) {
+      return;
+    }
+    legacyDriverPromptShown_ = true;
+    const QString deviceList = legacyLibusbBlockingDevices_.join(QStringLiteral("、"));
+    const int count = legacyLibusbBlockingDevices_.size();
+    QTimer::singleShot(0, this, [this, count, deviceList] {
+      if (!legacyDriverRestoreNeeded() || demoMode_) {
+        return;
+      }
+      QDialog dialog(this);
+      dialog.setWindowTitle(QStringLiteral("检测到旧版相机驱动占用"));
+      dialog.setModal(true);
+      dialog.setFixedWidth(480);
+      dialog.setStyleSheet(QStringLiteral(
+          "QDialog{background:#121214;color:#f2f2f3;font-family:'Noto Sans CJK SC','Microsoft YaHei UI';}"
+          "QLabel{color:#dcdce0;font-size:13px;background:transparent;}"
+          "QLabel#titleLbl{color:#ffffff;font-size:15px;font-weight:700;}"
+          "QPushButton{background:#2a2a30;color:#f4f4f5;border:1px solid #4d4d55;padding:7px 16px;font-size:13px;}"
+          "QPushButton:hover{background:#383842;}"
+          "QPushButton#primaryBtn{background:#ee2631;border:none;font-weight:600;}"
+          "QPushButton#primaryBtn:hover{background:#ff3b45;}"));
+
+      auto *layout = new QVBoxLayout(&dialog);
+      layout->setContentsMargins(22, 20, 22, 20);
+      layout->setSpacing(12);
+
+      auto *titleLbl = new QLabel(
+          QStringLiteral("检测到 %1 路眼镜相机被旧版驱动占用").arg(count), &dialog);
+      titleLbl->setObjectName(QStringLiteral("titleLbl"));
+      layout->addWidget(titleLbl);
+
+      auto *bodyLbl = new QLabel(
+          QStringLiteral("受影响设备：%1\n\n"
+                         "旧版 libuvc 眼动软件安装的 libusbK / WinUSB 驱动会导致新版软件无法识别相机。"
+                         "点击下方「一键恢复原生驱动」并在系统管理员提示中点击“是”，"
+                         "完成后拔插眼镜 USB 即可自动连接。")
+              .arg(deviceList),
+          &dialog);
+      bodyLbl->setWordWrap(true);
+      layout->addWidget(bodyLbl);
+
+      auto *btnRow = new QHBoxLayout();
+      auto *laterBtn = new QPushButton(QStringLiteral("稍后处理"), &dialog);
+      auto *restoreBtn = new QPushButton(QStringLiteral("一键恢复原生驱动"), &dialog);
+      restoreBtn->setObjectName(QStringLiteral("primaryBtn"));
+      restoreBtn->setDefault(true);
+      btnRow->addStretch(1);
+      btnRow->addWidget(laterBtn);
+      btnRow->addWidget(restoreBtn);
+      layout->addLayout(btnRow);
+
+      bool shouldRestore = false;
+      connect(restoreBtn, &QPushButton::clicked, &dialog, [&] {
+        shouldRestore = true;
+        dialog.accept();
+      });
+      connect(laterBtn, &QPushButton::clicked, &dialog, &QDialog::reject);
+      dialog.exec();
+      if (shouldRestore) {
+        runOneClickRestoreUvcDriver();
+      }
+    });
   }
 
   void clearTransientNotification() {
@@ -3129,6 +3243,22 @@ private:
           result.driverScanComplete = true;
           result.libuvcAccessBlocked = false;
           result.cameraDevices = etcap::enumerateCameraDevices();
+          // If DirectShow found no known glasses cameras, probe SetupAPI once to detect
+          // whether legacy libusbK/WinUSB drivers from older libuvc installs are hiding them.
+          const bool hasAnyKnownGlasses = std::any_of(
+              result.cameraDevices.begin(), result.cameraDevices.end(),
+              [](const etcap::CameraDeviceInfo &dev) {
+                return etcap::isKnownGlassesDevice(
+                    static_cast<std::uint16_t>(dev.vid),
+                    static_cast<std::uint16_t>(dev.pid));
+              });
+          if (!hasAnyKnownGlasses) {
+            etcap::CameraDriverEnumerationResult driverResult =
+                etcap::enumerateSupportedCameraDriverDevices();
+            if (driverResult.complete) {
+              result.driverDevices = std::move(driverResult.devices);
+            }
+          }
           return result;
         }
         etcap::CameraDriverEnumerationResult driverResult =
@@ -3349,6 +3479,33 @@ private:
     }
     if (kit == etcap::HardwareKit::Unknown ||
         (cameraDevices_.empty() && !cameraDevicesInjectedForTest_)) {
+      QStringList legacyBlocked;
+      for (const auto &drv : result.driverDevices) {
+        if (!drv.blocksNativeDirectShow) {
+          continue;
+        }
+        const QString svc = drv.serviceName.isEmpty()
+                                ? (drv.className.isEmpty() ? QStringLiteral("libusbK/WinUSB")
+                                                           : drv.className)
+                                : drv.serviceName;
+        legacyBlocked.push_back(
+            QStringLiteral("%1:%2 (%3)")
+                .arg(drv.vid, 4, 16, QLatin1Char('0'))
+                .arg(drv.pid, 4, 16, QLatin1Char('0'))
+                .toUpper()
+                .arg(svc));
+      }
+      legacyLibusbBlockingDevices_ = legacyBlocked;
+      const QString legacySig = legacyBlocked.join(QLatin1Char('|'));
+      if (!legacyBlocked.isEmpty() && legacySig != lastLoggedLegacyDriverSignature_) {
+        lastLoggedLegacyDriverSignature_ = legacySig;
+        qCWarning(kAppLog).noquote()
+            << QStringLiteral("Legacy WinUSB/libusbK driver blocking DirectShow on %1 glasses device(s): %2")
+                   .arg(legacyBlocked.size())
+                   .arg(legacyBlocked.join(QStringLiteral(", ")));
+      } else if (legacyBlocked.isEmpty()) {
+        lastLoggedLegacyDriverSignature_.clear();
+      }
       if (capturePipelineStarted_) {
         qCWarning(kAppLog).noquote()
             << QStringLiteral("Stopping capture pipeline: kit became Unknown or 0 devices");
@@ -3359,7 +3516,13 @@ private:
         deactivateMappingForNewWearer();
         observeEyeChannelHardwareConnection();
       }
-      if (!cameraDevices_.empty()) {
+      if (!legacyBlocked.isEmpty()) {
+        discoveryFeedback_ =
+            QStringLiteral("检测到 %1 路眼镜相机被旧版 WinUSB/libusbK 驱动占用（%2），请点击「一键恢复驱动」后重新插拔")
+                .arg(legacyBlocked.size())
+                .arg(legacyBlocked.join(QStringLiteral("、")));
+        maybePromptLegacyDriverRestore();
+      } else if (!cameraDevices_.empty()) {
         bool hasLiteScene = false;
         int liteEyeCount = 0;
         QStringList ids;
@@ -3393,6 +3556,8 @@ private:
     driverInstallAwaitingRefresh_ = false;
     streamsPausedForDriverInstall_ = false;
     captureBlockedByDriverMismatch_ = false;
+    legacyLibusbBlockingDevices_.clear();
+    lastLoggedLegacyDriverSignature_.clear();
     if (kit != activeHardwareKit_) {
       stopNearEyeProcessor();
       stopAllCameraStreams();
@@ -3882,6 +4047,7 @@ private:
     scenePreviewSequence_ = 0;
     mappedGazeValid_ = false;
     mappedGazeStatus_.clear();
+    clearMappedGazeTrail();
     cyclopeanQuadraticPrediction_ = etcap::CyclopeanQuadraticLivePrediction{};
   }
 
@@ -4428,6 +4594,9 @@ private:
   }
 
   [[nodiscard]] QString missingCameraBannerText() const {
+    if (legacyDriverRestoreNeeded()) {
+      return QStringLiteral("检测到旧版 WinUSB/libusbK 驱动占用眼镜相机，请点击右侧按钮一键恢复原生驱动");
+    }
     return etcap::missingCameraBannerTextWithErrors(
         eyeSnapshot_.hasFrame, rightEyeSnapshot_.hasFrame,
         sceneSnapshot_.hasFrame, binocularMode_,
@@ -6275,12 +6444,24 @@ private:
   }
 
   void refreshMappedGazeTrail() {
-    const std::optional<QPointF> gazePoint = activeMappedGazePoint();
-    if (!showGaze_ || scenePreviewImage_.isNull() || !gazePoint) {
+    if (!showGaze_ || scenePreviewImage_.isNull()) {
       clearMappedGazeTrail();
       return;
     }
     if (mappedGazeSource_ == QStringLiteral("test")) {
+      return;
+    }
+    const std::optional<QPointF> gazePoint = activeMappedGazePoint();
+    if (!gazePoint) {
+      if (!mappedGazeTrail_.empty()) {
+        if (!gazeTrailElapsed_.isValid()) {
+          gazeTrailElapsed_.start();
+        }
+        mappedGazeTrail_.advanceMissingGaze(gazeTrailElapsed_.elapsed());
+        if (mappedGazeTrail_.empty()) {
+          clearMappedGazeTrail();
+        }
+      }
       return;
     }
 
@@ -6320,11 +6501,23 @@ private:
     if (mappedGazeTrail_.empty()) {
       return;
     }
+    const bool isSyntheticTest = mappedGazeSource_ == QStringLiteral("test");
+    const std::int64_t nowMs =
+        (!isSyntheticTest && gazeTrailElapsed_.isValid())
+            ? gazeTrailElapsed_.elapsed()
+            : mappedGazeTrail_.latestTimestampMs();
+    const qreal fadeOpacity =
+        isSyntheticTest ? 1.0 : mappedGazeTrail_.displayOpacityAt(nowMs);
+    if (fadeOpacity <= 0.0) {
+      return;
+    }
     etcap::drawMappedOrganicGazeHeatmap(
         painter, imageRect, visibleViewport, sourceSize,
         mappedGazeTrail_.sourcePoints(), mappedGazeTrail_.generation(),
         &mappedGazeHeatmapCache_, mappedGazeTrail_.currentRawPoint(),
-        1.0, gazeColor_, mappedGazeTrail_.sampleFreshness());
+        fadeOpacity, gazeColor_,
+        isSyntheticTest ? mappedGazeTrail_.sampleFreshness()
+                        : mappedGazeTrail_.sampleFreshness(nowMs));
   }
 
   void drawCameraCard(QPainter &painter) {
@@ -6508,17 +6701,25 @@ private:
                      fittedMessage);
 
     if (bannerFeedbackButtonVisible()) {
-      const QRectF btnRect = bannerFeedbackButtonRect();
-      painter.setBrush(bannerFeedbackHovered_ ? QColor(238, 38, 49, 215)
-                                              : QColor(28, 28, 32, 224));
-      painter.setPen(QPen(bannerFeedbackHovered_ ? QColor(255, 130, 136, 220)
-                                                 : QColor(225, 94, 103, 150),
-                          1));
+      const bool restoreMode = legacyDriverRestoreNeeded();
+      const QRectF btnRect = activeBannerButtonRect();
+      if (restoreMode) {
+        painter.setBrush(bannerFeedbackHovered_ ? QColor(255, 65, 75, 240)
+                                                : QColor(238, 38, 49, 228));
+        painter.setPen(QPen(QColor(255, 160, 165, 220), 1));
+      } else {
+        painter.setBrush(bannerFeedbackHovered_ ? QColor(238, 38, 49, 215)
+                                                : QColor(28, 28, 32, 224));
+        painter.setPen(QPen(bannerFeedbackHovered_ ? QColor(255, 130, 136, 220)
+                                                   : QColor(225, 94, 103, 150),
+                            1));
+      }
       painter.drawRoundedRect(btnRect, 3, 3);
       setPainterFont(painter, 11, QFont::DemiBold, 0.2);
       painter.setPen(color("#ffffff"));
       painter.drawText(btnRect, Qt::AlignHCenter | Qt::AlignVCenter,
-                       QStringLiteral("反馈问题"));
+                       restoreMode ? QStringLiteral("一键恢复驱动")
+                                   : QStringLiteral("反馈问题"));
     }
 
     painter.restore();
@@ -8719,6 +8920,9 @@ private:
   QString actionFeedback_ = QStringLiteral("正在扫描可用设备");
   QString discoveryFeedback_;
   QString lastLoggedDiscoverySignature_;
+  QStringList legacyLibusbBlockingDevices_;
+  QString lastLoggedLegacyDriverSignature_;
+  bool legacyDriverPromptShown_ = false;
   QString applicationLicenseWarningText_;
   QString transientNotification_;
   QString nearEyeProcessorError_;

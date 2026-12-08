@@ -61,6 +61,14 @@ int main(int argc, char **argv) {
   const auto *fileDialogToolButton = fileDialog.findChild<QToolButton *>();
   require(fileDialogToolButton != nullptr && fileDialogToolButton->font().pixelSize() == 15,
           "file dialog child controls must use the compact interface font size");
+  const auto *backBtn = fileDialog.findChild<QToolButton *>(QStringLiteral("backButton"));
+  const auto *upBtn = fileDialog.findChild<QToolButton *>(QStringLiteral("toParentButton"));
+  require(backBtn != nullptr && !backBtn->icon().isNull() && backBtn->isVisible(),
+          "file dialog must expose a visible high-contrast Back arrow button");
+  require(upBtn != nullptr && !upBtn->icon().isNull() && upBtn->isVisible(),
+          "file dialog must expose a visible high-contrast Up-to-Parent arrow button");
+  require(upBtn->geometry().left() < fileDialog.width() / 2,
+          "Up-to-Parent navigation arrow must sit on the top-left toolbar side");
   fileDialog.close();
 
   QDialog customDialog;

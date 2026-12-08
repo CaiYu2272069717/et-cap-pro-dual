@@ -18,6 +18,8 @@ struct CameraDriverDeviceInfo {
   QString provider;
   QString version;
   bool libusbKActive = false;
+  QString serviceName;
+  bool blocksNativeDirectShow = false;
 };
 
 struct CameraDriverEnumerationResult {
@@ -53,5 +55,9 @@ struct CameraDriverInstallerInvocation {
 [[nodiscard]] bool launchCameraDriverInstaller(
     const std::filesystem::path &script,
     const CameraDriverDeviceInfo &device);
+[[nodiscard]] std::filesystem::path findRestoreUvcDriverScript();
+[[nodiscard]] bool launchRestoreUvcDriverScript(
+    const std::filesystem::path &script,
+    QString *error = nullptr);
 
 }  // namespace etcap

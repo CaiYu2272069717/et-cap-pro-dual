@@ -5,7 +5,7 @@
   #define OutputDir "..\dist"
 #endif
 #ifndef OutputBase
-  #define OutputBase "XDCLAB-Pro-Special-Setup-20261206"
+  #define OutputBase "XDCLAB-Pro-Special-Setup-20261208"
 #endif
 #ifndef IconFile
   #define IconFile "..\resources\icons\app_icon.ico"
@@ -14,7 +14,7 @@
 [Setup]
 AppId={{3B9E7A42-9C14-4F82-B81D-7E3A54C91F02}
 AppName=XDCLAB Eye Tracking Pro
-AppVersion=1.0.20261206
+AppVersion=1.0.20261208
 AppPublisher=XDCLAB / ZJU Eye Tracking
 DefaultDirName={autopf}\XDCLAB Eye Tracking Pro
 DefaultGroupName=XDCLAB Eye Tracking Pro
@@ -46,6 +46,7 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs 
 Name: "{autodesktop}\XDCLAB Eye Tracking Pro"; Filename: "{app}\app\et_cap_qt.exe"; WorkingDir: "{app}\app"; IconFilename: "{app}\app\et_cap_qt.exe"; Tasks: desktopicon
 Name: "{group}\XDCLAB Eye Tracking Pro"; Filename: "{app}\app\et_cap_qt.exe"; WorkingDir: "{app}\app"; IconFilename: "{app}\app\et_cap_qt.exe"
 Name: "{group}\Environment Self-Check"; Filename: "{app}\环境自检.bat"; WorkingDir: "{app}"
+Name: "{group}\Restore Native Camera Driver"; Filename: "{app}\恢复相机原生驱动.bat"; WorkingDir: "{app}"
 Name: "{group}\User Guide"; Filename: "{app}\使用说明.txt"; WorkingDir: "{app}"
 Name: "{group}\Uninstall XDCLAB Eye Tracking Pro"; Filename: "{uninstallexe}"
 

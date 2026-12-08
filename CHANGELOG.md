@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-08
+
+### 注视点防闪烁防重置、文件选择器左上角返回导航与软件内一键恢复原生相机驱动
+- **修复注视点短暂丢帧闪烁与有机造型重置（`src/organic_gaze_overlay.h`、`src/experience_window.cpp`、`src/recording_playback_window.cpp`）**：
+  - 新增 `OrganicGazeTrail::advanceMissingGaze()` 与 `displayOpacityAt()`：短暂丢瞳孔/瞬眨（`0~180 ms`）保持光圈与历史轨迹不闪烁、不清空，在 `500 ms` 内恢复有效注视点 `B` 时与 `A` 点无缝衔接出连续有机拖尾；持续丢失 `180~360 ms` 平滑淡出，`>500 ms` 后再清理重置。实时采集与回放页均已同步接入。
+- **修复文件选择器左上角缺少“返回上一级”箭头（`src/dialog_theme.cpp`）**：
+  - 为深色主题非原生 `QFileDialog` 的后退（`←`）、前进（`→`）、返回上一级（`↑`）、新建文件夹及视图切换按钮重绘高对比浅色 HiDPI 矢量图标并增强可见边框，将后退/前进/返回上一级箭头移至弹窗左上角（地址栏左侧），同时支持 `Alt+↑` / `Alt+←` / `Alt+→` 快捷键。
+- **自动检测旧版 `WinUSB`/`libusbK` 驱动占用并支持软件内一键恢复原生 UVC 驱动（`src/camera_driver_manager.h/.cpp`、`src/experience_window.cpp`、`scripts/restore_uvc_driver.ps1`、`scripts/package_portable.ps1`、`scripts/installer.iss`）**：
+  - DirectShow 未枚举到眼镜相机时自动通过 SetupAPI 检测是否存在被旧版 `libusbK`/`WinUSB`/`libusb0` 占用的 Pro/Lite 摄像头；首次检测到时主动弹出引导对话框，并在底部红条右侧显示高亮 **「一键恢复驱动」** 按钮，点击即可经 UAC 管理员授权自动卸载旧版驱动并触发系统恢复自带 `usbvideo.sys`。
+  - 绿色包与安装脚本同步内置 `tools/restore_uvc_driver.ps1` 与 `恢复相机原生驱动.bat`，并消除 `camera_capture.cpp` 中每 2 秒重复刷屏的被过滤相机告警日志。
+- **单元测试补充**：扩展 `et_qt_overlay_tests`（`A → 丢帧 → B` 连续轨迹与平滑淡出断言）与 `dialog_theme_tests`（左上角返回/上一级按钮可见性与图标校验）。
+
 ## 2026-12-06
 
 ### Tobii 风格注视光圈增强、3-USB Lite 兼容修复与文案统一

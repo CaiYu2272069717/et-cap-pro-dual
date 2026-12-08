@@ -135,6 +135,31 @@ void testOrganicGazeTrailUsesReferenceAdaptiveFilterAndWindow() {
   points = trail.sourcePoints();
   require(points.size() == 1 && points.front() == QPointF(1000.0, 600.0),
           "a jump over 240 px must start a new isolated heat spot");
+
+  // Brief gaze dropout (A -> invalid frames for ~100 ms -> B) must hold without
+  // flickering and smoothly connect A -> B instead of resetting to a plain circle.
+  etcap::OrganicGazeTrail dropoutTrail;
+  require(dropoutTrail.update(QPointF(300.0, 300.0), 1000, sourceSize),
+          "point A must initialize the dropout continuity trail");
+  dropoutTrail.advanceMissingGaze(1033);
+  dropoutTrail.advanceMissingGaze(1066);
+  dropoutTrail.advanceMissingGaze(1100);
+  require(!dropoutTrail.empty() && dropoutTrail.displayOpacityAt(1100) == 1.0,
+          "brief gaze dropout under 180 ms must keep the trail alive at full opacity");
+  require(dropoutTrail.update(QPointF(360.0, 320.0), 1120, sourceSize),
+          "point B resuming after a brief dropout must succeed");
+  require(dropoutTrail.size() == 2,
+          "A -> brief dropout -> B must preserve both points for continuous organic trail");
+
+  // Fade out smoothly between 180 ms and 360 ms, then hard-clear after 500 ms.
+  const qreal midFade = dropoutTrail.displayOpacityAt(1120 + 270);
+  require(midFade > 0.3 && midFade < 0.7,
+          "prolonged gaze dropout must fade smoothly rather than snapping");
+  require(dropoutTrail.displayOpacityAt(1120 + 380) == 0.0,
+          "gaze ring must reach zero opacity after fade end");
+  dropoutTrail.advanceMissingGaze(1120 + 550);
+  require(dropoutTrail.empty(),
+          "gaze trail must clear cleanly after exceeding the 500 ms reset gap");
 }
 
 void testOrganicHeatmapKeepsCurrentCenterDeepest() {

@@ -1,6 +1,6 @@
 param(
   [string]$OutputDir = "",
-  [string]$OutputBase = "XDCLAB-Pro-Special-Setup-20261206",
+  [string]$OutputBase = "XDCLAB-Pro-Special-Setup-20261208",
   [switch]$SkipPortableRebuild
 )
 

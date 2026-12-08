@@ -44,6 +44,9 @@ Copy-Item (Join-Path $RepoRoot "scripts\analyze_session_quality.py") "$OutputDir
 if (Test-Path (Join-Path $RepoRoot "scripts\unpack_xdc.py")) {
   Copy-Item (Join-Path $RepoRoot "scripts\unpack_xdc.py") "$OutputDir\tools\unpack_xdc.py" -Force
 }
+if (Test-Path (Join-Path $RepoRoot "scripts\restore_uvc_driver.ps1")) {
+  Copy-Item (Join-Path $RepoRoot "scripts\restore_uvc_driver.ps1") "$OutputDir\tools\restore_uvc_driver.ps1" -Force
+}
 foreach ($notice in @("THIRD_PARTY_NOTICES.md")) {
   $p = Join-Path $RepoRoot $notice
   if (Test-Path $p) { Copy-Item $p (Join-Path $OutputDir $notice) -Force }
@@ -198,6 +201,14 @@ function Make-PortableLaunch($extraArgs) {
 }
 
 Write-Bat (Join-Path $OutputDir "启动采集软件.bat") (Make-PortableLaunch "")
+Write-Bat (Join-Path $OutputDir "恢复相机原生驱动.bat") @(
+  '@echo off',
+  'setlocal',
+  'set "ROOT=%~dp0"',
+  'if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"',
+  'powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\tools\restore_uvc_driver.ps1"',
+  'endlocal'
+)
 
 $readmeLines = @(
   'XDCLAB Eye Tracking Pro 特供版（Windows 独立版）使用说明',
@@ -214,7 +225,8 @@ $readmeLines = @(
   '1. 插上 Pro 或 3-USB Lite 眼动仪 USB，双击桌面【XDCLAB Eye Tracking Pro】即可自动检测并连接。',
   '2. 点击【校准】按钮：输入被试编号，多显示器环境下各屏幕左上角会显示编号标识，选好屏幕后进入 16 点（4×4 随机顺序）校准。',
   '3. 校准完成后直接点击右上角录制即可开始正式采集；停录后后台低优先级打包为单个 .xdc（内含数据与质量报告，命名如 Pro20261205172030001.xdc），自动清理临时文件，不阻塞下一次录制。',
-  '4. 点击右侧【设置】图标可自定义注视点颜色及开关“免校准直录（原始模式）”；遇到相机或运行异常可在右下角【i（软件信息）】点击“反馈问题”一键打包诊断日志。'
+  '4. 点击右侧【设置】图标可自定义注视点颜色及开关“免校准直录（原始模式）”；遇到相机或运行异常可在右下角【i（软件信息）】点击“反馈问题”一键打包诊断日志。',
+  '5. 若电脑此前装过旧版 libuvc 眼动软件导致新版无法识别相机，请双击【恢复相机原生驱动.bat】移除旧版 libusbK/WinUSB 驱动，拔插眼镜 USB 后即可自动连接。'
 )
 [System.IO.File]::WriteAllText((Join-Path $OutputDir "使用说明.txt"), (($readmeLines -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
 

@@ -26,6 +26,8 @@ namespace etcap {
 
 inline constexpr std::int64_t kOrganicGazeTrailDurationMs = 400;
 inline constexpr std::int64_t kOrganicGazeTrailResetGapMs = 500;
+inline constexpr std::int64_t kOrganicGazeDropoutHoldMs = 180;
+inline constexpr std::int64_t kOrganicGazeDropoutFadeEndMs = 360;
 inline constexpr std::size_t kOrganicGazeTrailMaximumSamples = 12;
 inline constexpr qreal kOrganicGazeJumpThresholdPx = 240.0;
 inline constexpr qreal kOrganicGazeMinimumSpacingPx = 5.0;
@@ -50,11 +52,14 @@ public:
                             std::int64_t timestampMs,
                             const QSize &sourceSize) {
     if (sourceSize.width() <= 0 || sourceSize.height() <= 0 ||
-        timestampMs < 0 || !std::isfinite(rawPoint.x()) ||
-        !std::isfinite(rawPoint.y()) || rawPoint.x() < 0.0 ||
-        rawPoint.x() >= sourceSize.width() || rawPoint.y() < 0.0 ||
-        rawPoint.y() >= sourceSize.height()) {
+        timestampMs < 0) {
       clear();
+      return false;
+    }
+    if (!std::isfinite(rawPoint.x()) || !std::isfinite(rawPoint.y()) ||
+        rawPoint.x() < 0.0 || rawPoint.x() >= sourceSize.width() ||
+        rawPoint.y() < 0.0 || rawPoint.y() >= sourceSize.height()) {
+      advanceMissingGaze(timestampMs);
       return false;
     }
 
@@ -111,6 +116,53 @@ public:
     rawPoint_.reset();
   }
 
+  // Called on frames where gaze is momentarily unavailable (e.g., 1-5 frame pupil drop
+  // or fast blink). Keeps the trail intact during the grace window so the ring neither
+  // flickers nor resets to a plain static circle when valid gaze resumes at point B.
+  void advanceMissingGaze(std::int64_t timestampMs) noexcept {
+    if (samples_.empty()) {
+      return;
+    }
+    const std::int64_t gapMs = timestampMs - samples_.back().timestampMs;
+    if (gapMs < 0 || gapMs > kOrganicGazeTrailResetGapMs) {
+      clear();
+      return;
+    }
+    const std::int64_t oldestTimestamp =
+        timestampMs - kOrganicGazeTrailDurationMs;
+    bool pruned = false;
+    while (samples_.size() > 1 &&
+           samples_.front().timestampMs < oldestTimestamp) {
+      samples_.pop_front();
+      pruned = true;
+    }
+    if (pruned) {
+      ++generation_;
+    }
+  }
+
+  [[nodiscard]] std::int64_t latestTimestampMs() const noexcept {
+    return samples_.empty() ? -1 : samples_.back().timestampMs;
+  }
+
+  [[nodiscard]] qreal displayOpacityAt(std::int64_t timestampMs) const noexcept {
+    if (samples_.empty()) {
+      return 0.0;
+    }
+    const std::int64_t gapMs = timestampMs - samples_.back().timestampMs;
+    if (gapMs < 0 || gapMs > kOrganicGazeDropoutFadeEndMs) {
+      return 0.0;
+    }
+    if (gapMs <= kOrganicGazeDropoutHoldMs) {
+      return 1.0;
+    }
+    const qreal span = static_cast<qreal>(
+        std::max<std::int64_t>(1, kOrganicGazeDropoutFadeEndMs - kOrganicGazeDropoutHoldMs));
+    return std::clamp(
+        1.0 - static_cast<qreal>(gapMs - kOrganicGazeDropoutHoldMs) / span,
+        0.0, 1.0);
+  }
+
   [[nodiscard]] bool empty() const noexcept { return samples_.empty(); }
   [[nodiscard]] std::size_t size() const noexcept { return samples_.size(); }
   [[nodiscard]] std::uint64_t generation() const noexcept {
@@ -129,13 +181,16 @@ public:
     return points;
   }
 
-  [[nodiscard]] std::vector<float> sampleFreshness() const {
+  [[nodiscard]] std::vector<float> sampleFreshness(
+      std::optional<std::int64_t> referenceTimestampMs = std::nullopt) const {
     std::vector<float> freshness;
     freshness.reserve(samples_.size());
     if (samples_.empty()) {
       return freshness;
     }
-    const std::int64_t latestTimestamp = samples_.back().timestampMs;
+    const std::int64_t latestTimestamp =
+        std::max(samples_.back().timestampMs,
+                 referenceTimestampMs.value_or(samples_.back().timestampMs));
     const float duration =
         static_cast<float>(std::max<std::int64_t>(1, kOrganicGazeTrailDurationMs));
     for (const OrganicGazeTrailSample &sample : samples_) {
@@ -275,18 +330,21 @@ public:
                              std::uint64_t trailGeneration,
                              const QPointF &currentSourcePoint,
                              qreal opacity,
-                             QRgb gazeColorRgb) const noexcept {
+                             QRgb gazeColorRgb,
+                             int freshnessBucket) const noexcept {
     return valid_ && imageRect_ == imageRect &&
            visibleViewport_ == visibleViewport && sourceSize_ == sourceSize &&
            trailGeneration_ == trailGeneration &&
            currentSourcePoint_ == currentSourcePoint && opacity_ == opacity &&
-           gazeColorRgb_ == gazeColorRgb;
+           gazeColorRgb_ == gazeColorRgb &&
+           freshnessBucket_ == freshnessBucket;
   }
 
   void store(const QRectF &imageRect, const QRectF &visibleViewport,
              const QSize &sourceSize, std::uint64_t trailGeneration,
              const QPointF &currentSourcePoint, qreal opacity,
-             QRgb gazeColorRgb, const QRect &roi, QImage overlay) {
+             QRgb gazeColorRgb, int freshnessBucket, const QRect &roi,
+             QImage overlay) {
     imageRect_ = imageRect;
     visibleViewport_ = visibleViewport;
     sourceSize_ = sourceSize;
@@ -294,6 +352,7 @@ public:
     currentSourcePoint_ = currentSourcePoint;
     opacity_ = opacity;
     gazeColorRgb_ = gazeColorRgb;
+    freshnessBucket_ = freshnessBucket;
     roi_ = roi;
     overlay_ = std::move(overlay);
     valid_ = true;
@@ -330,6 +389,7 @@ private:
   QPointF currentSourcePoint_;
   qreal opacity_ = 1.0;
   QRgb gazeColorRgb_ = defaultOrganicGazeColor().rgb();
+  int freshnessBucket_ = 0;
   QRect roi_;
   QImage overlay_;
   bool valid_ = false;
@@ -365,10 +425,24 @@ inline void drawMappedOrganicGazeHeatmap(
     heatSourcePoint = sourcePoints.back();
   }
 
+  int freshnessBucket = 0;
+  if (sourcePoints.size() > 1) {
+    float maxHistFresh = 1.0F;
+    if (sampleFreshness.size() == sourcePoints.size()) {
+      maxHistFresh = 0.0F;
+      for (std::size_t i = 0; i + 1 < sampleFreshness.size(); ++i) {
+        maxHistFresh = std::max(maxHistFresh, std::clamp(sampleFreshness[i], 0.0F, 1.0F));
+      }
+    }
+    freshnessBucket = qRound(maxHistFresh * 20.0F);
+  }
+  const qreal quantizedOpacity =
+      std::round(std::clamp(opacity, 0.0, 1.0) * 50.0) / 50.0;
+
   if (cache != nullptr &&
       cache->matches(imageRect, visibleViewport, sourceSize,
-                     trailGeneration, heatSourcePoint, opacity,
-                     gazeColorRgb)) {
+                     trailGeneration, heatSourcePoint, quantizedOpacity,
+                     gazeColorRgb, freshnessBucket)) {
     cache->paint(painter);
     return;
   }
@@ -852,8 +926,8 @@ inline void drawMappedOrganicGazeHeatmap(
 
   if (cache != nullptr) {
     cache->store(imageRect, visibleViewport, sourceSize, trailGeneration,
-                 heatSourcePoint, opacity, gazeColorRgb, roi,
-                 std::move(overlay));
+                 heatSourcePoint, quantizedOpacity, gazeColorRgb,
+                 freshnessBucket, roi, std::move(overlay));
     cache->paint(painter);
   } else {
     painter.save();
