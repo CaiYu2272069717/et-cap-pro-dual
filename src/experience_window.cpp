@@ -3658,10 +3658,11 @@ private:
       return;
     }
 
+    const bool currentKitStillBound = capturePipelineStarted_ && cameraBindingsStillPresent();
     const auto kit = hardwareKitPinnedByUser_ || cameraDevicesInjectedForTest_
         ? activeHardwareKit_
         : etcap::autoSelectHardwareKit(cameraDevices_,
-              capturePipelineStarted_ ? activeHardwareKit_ : etcap::HardwareKit::Unknown,
+              currentKitStillBound ? activeHardwareKit_ : etcap::HardwareKit::Unknown,
               preferredBinocularMode_);
     {
       const auto *matchedEye = etcap::selectBestProV1EyeDevice(cameraDevices_);
@@ -3776,7 +3777,7 @@ private:
       stopAllCameraStreams();
       capturePipelineStarted_ = false;
       setHardwareKitConfiguration(kit, liteHighFps_);
-    } else if (capturePipelineStarted_ && cameraBindingsStillPresent()) {
+    } else if (currentKitStillBound) {
       // Never restart active cameras just because another kit or webcam appeared.
       return;
     }
@@ -5863,7 +5864,8 @@ private:
     calibrationTargetWindow_.showProgress(0);
     calibrationTargetWindow_.showPoint(firstPointId, calibrationPointNormalizedForId(firstPointId));
     calibrationPointElapsed_.restart();
-    updateCalibrationStatus(1, 0, QStringLiteral("等待识别屏幕圆点"));
+    updateCalibrationStatus(1, 0,
+                            QStringLiteral("目标显示后等待 0.50 s 再开始稳定性判定"));
     refreshStatus();
     return true;
   }
@@ -5918,70 +5920,30 @@ private:
     log.write(header.toUtf8());
   }
 
-  [[nodiscard]] QString calibrationGateBlockReason(
-      bool targetCurrent, bool leftEyeRoiStable, bool rightEyeRoiStable,
-      bool leftEye3dValid, bool rightEye3dValid, bool pairCurrent,
-      bool hasPair, double leftSceneDeltaMs, double rightSceneDeltaMs,
-      uint32_t leftEyeSequence, uint32_t rightEyeSequence,
-      int pointIndex, int pairCount) const {
-    if (binocularMode_ ? !leftEyeRoiStable && !rightEyeRoiStable
-                       : !leftEyeRoiStable) {
-      return binocularMode_ ? QStringLiteral("左右近眼 ROI 均未稳定")
-                            : QStringLiteral("近眼 ROI 未稳定");
+  [[nodiscard]] QString calibrationSampleWaitReason(
+      const etcap::CalibrationPointGateDecision &decision) const {
+    if (decision.acceptSample) {
+      return QStringLiteral("已采集有效样本，等待下一组新帧");
     }
-    if (!calibrationTarget_.valid) {
-      return QStringLiteral("等待目标识别");
+    using Rejection = etcap::CalibrationPointGateRejection;
+    switch (decision.rejection) {
+    case Rejection::TargetUnavailable: return QStringLiteral("当前前视目标不可用于采样");
+    case Rejection::EyeRoiUnstable: return QStringLiteral("等待近眼 ROI 稳定");
+    case Rejection::LeftEyeInvalid:
+      return binocularMode_ ? QStringLiteral("等待左侧近眼有效的 3D 结果")
+                            : QStringLiteral("等待近眼有效的 3D 结果");
+    case Rejection::RightEyeInvalid: return QStringLiteral("等待右侧近眼有效的 3D 结果");
+    case Rejection::PairNotCurrent: return QStringLiteral("等待新双目样本");
+    case Rejection::SequenceReused: return QStringLiteral("等待未采过的新帧");
+    case Rejection::TimestampInvalid: return QStringLiteral("等待有效时间戳");
+    case Rejection::EyeSceneTimeDeltaExceeded: return QStringLiteral("近眼和前视时间差过大");
+    case Rejection::PointComplete: return QStringLiteral("当前点已采满");
+    case Rejection::None: break;
     }
-    if (!targetCurrent) {
-      return QStringLiteral("等待当前目标帧");
-    }
-    if (!leftEye3dValid) {
-      return QStringLiteral("左眼3D无效");
-    }
-    if (binocularMode_ && !rightEye3dValid) {
-      return QStringLiteral("右眼3D无效");
-    }
-    if (false && binocularMode_ && (!hasPair || !pairCurrent)) {
-      return QStringLiteral("等待当前双目pair");
-    }
-    if (false && binocularMode_ &&
-        (!std::isfinite(leftSceneDeltaMs) || !std::isfinite(rightSceneDeltaMs))) {
-      return QStringLiteral("等待scene时间戳");
-    }
-    const double futureToleranceMs =
-        etcap::kCalibrationEyeSceneMaxDeltaSeconds * 1000.0;
-    const double binocularMaxAgeMs =
-        etcap::kCalibrationBinocularPairMaxAgeSeconds * 1000.0;
-    const bool leftSceneDeltaExceeded =
-        false && std::isfinite(leftSceneDeltaMs) &&
-        (binocularMode_ ? leftSceneDeltaMs < -binocularMaxAgeMs ||
-                              leftSceneDeltaMs > futureToleranceMs
-                        : std::abs(leftSceneDeltaMs) > futureToleranceMs);
-    if (leftSceneDeltaExceeded) {
-      return QStringLiteral("左眼与scene时差超限");
-    }
-    if (false && binocularMode_ && std::isfinite(rightSceneDeltaMs) &&
-        (rightSceneDeltaMs < -binocularMaxAgeMs ||
-         rightSceneDeltaMs > futureToleranceMs)) {
-      return QStringLiteral("右眼与scene时差超限");
-    }
-    if (pointIndex >= 1 && pointIndex <= etcap::kCalibrationPointCount &&
-        pairCount >= etcap::kCalibrationSamplesRequiredPerPoint) {
-      return QStringLiteral("当前点已完成");
-    }
-    const bool leftSequenceReused =
-        leftEyeSequence == lastCalibrationEyeSequence_ ||
-        leftEyeSequence == lastCalibrationBinocularEyeSequences_[1];
-    const bool rightSequenceReused =
-        rightEyeSequence == lastCalibrationBinocularEyeSequences_[0];
-    if (leftSequenceReused || (binocularMode_ && rightSequenceReused) ||
-        sceneSnapshot_.sequence == lastCalibrationSceneSequence_) {
-      return QStringLiteral("等待新同步样本");
-    }
-    return QStringLiteral("门控条件已满足");
+    return QStringLiteral("等待有效样本");
   }
 
-  void appendCalibrationGateDiagnostic(int pointIndex, const QString &detail) {
+  void appendCalibrationGateDiagnostic(int displayStep, const QString &detail) {
     etcap::BinocularEyeObservation eye0;
     etcap::BinocularEyeObservation eye1;
     if (binocularMode_) {
@@ -5996,8 +5958,8 @@ private:
     const bool leftEyeRoiStable = hasStableNearEyeRoi();
     const bool rightEyeRoiStable = hasStableRightNearEyeRoi();
     const bool leftEye3dValid =
-        binocularMode_ ? hasPair && eye1.valid : hasRealtimeNearEyeGaze();
-    const bool rightEye3dValid = binocularMode_ && hasPair && eye0.valid;
+        binocularMode_ ? eye1.valid : hasRealtimeNearEyeGaze();
+    const bool rightEye3dValid = binocularMode_ && eye0.valid;
     const bool sceneTimestampAvailable =
         hasPair && sceneSnapshot_.hasFrame &&
         std::isfinite(sceneSnapshot_.steadySeconds) &&
@@ -6011,10 +5973,8 @@ private:
         sceneTimestampAvailable
             ? (eye0.timestampSeconds - sceneSnapshot_.steadySeconds) * 1000.0
             : std::numeric_limits<double>::quiet_NaN();
-    const int pairCount =
-        pointIndex >= 1 && pointIndex <= etcap::kCalibrationPointCount
-            ? calibrationBinocularPairsPerPoint_[static_cast<std::size_t>(pointIndex - 1)]
-            : 0;
+    const int targetId = currentCalibrationPointId();
+    const int pairCount = etcap::calibrationPointSampleCount(calibrationBinocularPairsPerPoint_, targetId);
     const uint32_t leftEyeSequence =
         hasPair ? static_cast<uint32_t>(eye1.sequence) : nearEyeResult_.frame.sequence;
     const uint32_t rightEyeSequence =
@@ -6022,14 +5982,11 @@ private:
     QString oneLineDetail = detail;
     oneLineDetail.replace(QLatin1Char('\r'), QLatin1Char(' '));
     oneLineDetail.replace(QLatin1Char('\n'), QLatin1Char(' '));
-    const QString blockReason = calibrationGateBlockReason(
-        targetCurrent, leftEyeRoiStable, rightEyeRoiStable, leftEye3dValid,
-        rightEye3dValid, pairCurrent, hasPair, leftSceneDeltaMs,
-        rightSceneDeltaMs, leftEyeSequence, rightEyeSequence,
-        pointIndex, pairCount);
+    // Use the reason from the actual sampling path, not a second gate with
+    // different inputs. Display order and grid target ID differ when shuffled.
     const QString diagnostic =
         QStringLiteral(
-            "point=%1/16 block_reason=%2 detail=%3 "
+            "point=%1/16 target_id=%2 block_reason=%3 detail=%3 "
             "target_valid=%4 target_current=%5 "
             "left_roi_stable=%6 left_stable_seconds=%7 left_diff_max=%8 "
             "right_roi_stable=%9 right_stable_seconds=%10 right_diff_max=%11 "
@@ -6038,8 +5995,9 @@ private:
             "latest_update_kind=%18 pair_current=%19 pair_count=%20/%21 "
             "left_sequence=%22 right_sequence=%23 "
             "left_scene_delta_ms=%24 right_scene_delta_ms=%25")
-            .arg(pointIndex)
-            .arg(blockReason, oneLineDetail)
+            .arg(displayStep)
+            .arg(targetId)
+            .arg(oneLineDetail)
             .arg(calibrationLogBoolean(calibrationTarget_.valid),
                  calibrationLogBoolean(targetCurrent),
                  calibrationLogBoolean(leftEyeRoiStable),
@@ -6112,11 +6070,9 @@ private:
     gateInput.targetValid = target.valid && sceneRayValid;
     gateInput.targetCurrent = calibrationTargetSceneSequence_ == sceneSnapshot_.sequence;
     gateInput.leftEyeRoiStable = hasStableNearEyeRoi();
-    gateInput.leftEye3dValid =
-        hasRealtimeNearEyeGaze() && (!binocularMode_ || (hasPair && eye1.valid));
+    gateInput.leftEye3dValid = binocularMode_ ? eye1.valid : hasRealtimeNearEyeGaze();
     gateInput.rightEyeRoiStable = hasStableRightNearEyeRoi();
-    gateInput.rightEye3dValid =
-        hasRealtimeRightNearEyeGaze() && hasPair && eye0.valid;
+    gateInput.rightEye3dValid = binocularMode_ && eye0.valid;
     gateInput.pairCurrent = hasPair;
     gateInput.sceneSequence = sceneSnapshot_.sequence;
     gateInput.leftEyeSequence =
@@ -6403,8 +6359,8 @@ private:
                               QStringLiteral("等待任一近眼 ROI 连续稳定 0.50 s"));
       return;
     }
-    // Screen-target contour extraction is costly. Do not perform it until the
-    // near-eye ROI is stable, then keep it at a preview-friendly 10 Hz.
+    // Screen-target extraction is throttled to 10 Hz. Don't spend a slot on a
+    // tick when the eye result is unusable or has already been sampled.
     if (!hasCalibrationRoiStability()) {
       calibrationTarget_ = etcap::CalibrationTarget{};
       calibrationTargetSceneSequence_ = std::numeric_limits<uint32_t>::max();
@@ -6413,10 +6369,25 @@ private:
                               QStringLiteral("等待近眼 ROI 稳定，通过后识别屏幕圆点"));
       return;
     }
+    const bool gazeReady = hasCalibrationGaze();
+    const auto lastLeftSequence = binocularMode_ ? lastCalibrationBinocularEyeSequences_[1]
+                                                : lastCalibrationEyeSequence_;
+    const bool freshEyes = nearEyeResult_.frame.sequence != lastLeftSequence &&
+        (!binocularMode_ || rightNearEyeResult_.frame.sequence != lastCalibrationBinocularEyeSequences_[0]);
     if (screenTargetDetectionGate_.shouldDetect(scenePreviewSequence_,
-                                                sceneSnapshot_.steadySeconds)) {
+                                                sceneSnapshot_.steadySeconds,
+                                                gazeReady && freshEyes)) {
       calibrationTarget_ = etcap::detectScreenTarget(scenePreviewImage_);
       calibrationTargetSceneSequence_ = scenePreviewSequence_;
+    }
+    if (!gazeReady) {
+      updateCalibrationStatus(displayStep, sampleCount,
+                              QStringLiteral("近眼 ROI 已稳定，等待有效的 3D 结果"));
+      return;
+    }
+    if (!freshEyes) {
+      updateCalibrationStatus(displayStep, sampleCount, QStringLiteral("等待未采过的近眼新帧"));
+      return;
     }
     if (!calibrationTarget_.valid || pointIndex < 1 ||
         pointIndex > etcap::kCalibrationPointCount) {
@@ -6430,19 +6401,11 @@ private:
                               QStringLiteral("近眼 ROI 已稳定，等待前视目标检测帧"));
       return;
     }
-    if (!hasCalibrationRoiStability()) {
-      updateCalibrationStatus(displayStep, sampleCount, QStringLiteral("已识别目标，等待近眼 ROI 稳定"));
-      return;
-    }
-    if (!hasCalibrationGaze()) {
-      updateCalibrationStatus(displayStep, sampleCount, QStringLiteral("近眼 ROI 已稳定，等待 3D gaze 有效"));
-      return;
-    }
     const etcap::CalibrationPointGateDecision gateDecision =
         appendCalibrationSample(pointIndex, calibrationTarget_);
     sampleCount = etcap::calibrationPointSampleCount(calibrationSamplesPerPoint_, pointIndex);
     if (!gateDecision.advancePoint) {
-      updateCalibrationStatus(displayStep, sampleCount, calibrationTarget_.detail);
+      updateCalibrationStatus(displayStep, sampleCount, calibrationSampleWaitReason(gateDecision));
       return;
     }
     calibrationTargetWindow_.showProgress(displayStep);

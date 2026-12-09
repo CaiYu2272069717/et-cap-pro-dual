@@ -98,6 +98,16 @@ void testScreenTargetDetectionGate() {
   require(gate.shouldDetect(3, 0.11), "reset after unstable ROI must admit the current frame");
 }
 
+void testUnusableEyesDoNotConsumeTargetDetectionWindow() {
+  etcap::ScreenTargetDetectionGate gate;
+  require(!gate.shouldDetect(101, 3.000, false),
+          "do not spend a target detection slot when eyes cannot provide a fresh usable sample");
+  require(gate.shouldDetect(102, 3.033, true),
+          "the first usable eyes must admit the next scene frame without waiting 100 ms");
+  require(!gate.shouldDetect(103, 3.066, true),
+          "actual target recognition must still be limited to 10 Hz");
+}
+
 etcap::CalibrationPointGateInput validBinocularGateInput() {
   etcap::CalibrationPointGateInput input;
   input.binocularMode = true;
@@ -301,6 +311,7 @@ int main() {
   testScreenTargetRecognition();
   testScreenTargetRejectsPlainBrightDisk();
   testScreenTargetDetectionGate();
+  testUnusableEyesDoNotConsumeTargetDetectionWindow();
   testBinocularPointGateAcceptsEitherStableRoiAndRequiresBothEyes3d();
   testBinocularPointGateDoesNotRequireMatcherCurrentPair();
   testBinocularPairCanTrailLatestProcessorResultsByOneFrame();

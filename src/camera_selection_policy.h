@@ -202,13 +202,14 @@ inline const CameraDeviceInfo *selectBestProV1SceneDevice(
 }
 
 // Auto-select connected hardware kit supporting Pro V1 and 3-USB Lite:
-//   Priority: Pro V1 (0BDE:8076 + scene) > 3-USB Lite (10BB:2B08 + 0C45:6366 eye(s)).
+//   Priority: Pro V1 unless it would borrow the front camera of a complete Lite kit.
 //   Sticky: an already connected valid kit is never preempted by plugging another kit in.
 inline HardwareKit autoSelectHardwareKit(const std::vector<CameraDeviceInfo> &devices,
                                         HardwareKit connectedKit, bool binocular) {
-  const bool proV1Ready =
-      selectBestProV1EyeDevice(devices) != nullptr &&
-      selectBestProV1SceneDevice(devices) != nullptr;
+  const auto *proScene = selectBestProV1EyeDevice(devices) != nullptr
+                             ? selectBestProV1SceneDevice(devices)
+                             : nullptr;
+  const bool proV1Ready = proScene != nullptr;
 
   bool liteScene = false;
   int liteEyes = 0;
@@ -235,6 +236,12 @@ inline HardwareKit autoSelectHardwareKit(const std::vector<CameraDeviceInfo> &de
     return HardwareKit::ProV1;
   }
   if (connectedKit == HardwareKit::ThreeUsbLite && liteReady) {
+    return HardwareKit::ThreeUsbLite;
+  }
+  if (liteReady && liteEyes >= 2 && proScene != nullptr &&
+      proScene->vid == kLiteSceneCameraVid && proScene->pid == kLiteSceneCameraPid) {
+    // 10BB:2B08 is also a Pro V1 fallback. A loose Pro eye must not use it to
+    // form a new Pro kit when both Lite eyes already identify a complete kit.
     return HardwareKit::ThreeUsbLite;
   }
   if (proV1Ready) {

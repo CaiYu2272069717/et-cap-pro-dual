@@ -3,10 +3,10 @@
 #include "recording_artifacts.h"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <map>
 #include <numeric>
+#include <set>
 
 #include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
@@ -342,18 +342,15 @@ bool writeCalibrationMappingReport(
   }
   painter.restore();
 
-  std::array<bool, 10> targetDrawn = {};
+  std::set<int> drawnTargetIds;
   QFont pointFont(QStringLiteral("Courier New"));
   pointFont.setPixelSize(13);
   pointFont.setBold(true);
   painter.setFont(pointFont);
   for (const PlottedSample &sample : plottedSamples) {
-    if (sample.pointIndex < 1 ||
-        sample.pointIndex >= static_cast<int>(targetDrawn.size()) ||
-        targetDrawn[static_cast<std::size_t>(sample.pointIndex)]) {
+    if (sample.pointIndex < 1 || !drawnTargetIds.insert(sample.pointIndex).second) {
       continue;
     }
-    targetDrawn[static_cast<std::size_t>(sample.pointIndex)] = true;
     const QPointF target = plotPoint(sample.target, plot, sceneSize);
     painter.setPen(QPen(targetColor, 2.0));
     painter.setBrush(Qt::NoBrush);

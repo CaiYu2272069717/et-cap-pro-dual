@@ -1197,8 +1197,8 @@ int main(int argc, char **argv) {
   const QString initialGateLog = readCalibrationGateLog();
   if (initialGateLog.isEmpty() || initialGateLog.contains(QStringLiteral("stale")) ||
       !initialGateLog.contains(QStringLiteral("session_start=")) ||
-      !initialGateLog.contains(QStringLiteral("point=1/16")) ||
-      !initialGateLog.contains(QStringLiteral("block_reason=近眼 ROI 未稳定")) ||
+      !initialGateLog.contains(QStringLiteral("point=1/16 target_id=1")) ||
+      !initialGateLog.contains(QStringLiteral("block_reason=目标显示后等待 0.50 s 再开始稳定性判定")) ||
       !initialGateLog.contains(QStringLiteral("target_valid=no target_current=no")) ||
       !initialGateLog.contains(QStringLiteral("left_roi_stable=no"))) {
     return 87;
@@ -1207,7 +1207,7 @@ int main(int argc, char **argv) {
   window.updateCalibrationGateStatusForTest(2, 0, QStringLiteral("测试状态变化"));
   const QString changedGateLog = readCalibrationGateLog();
   if (diagnosticLineCount(changedGateLog) != initialDiagnosticLines + 1 ||
-      !changedGateLog.contains(QStringLiteral("point=2/16")) ||
+      !changedGateLog.contains(QStringLiteral("point=2/16 target_id=1")) ||
       !changedGateLog.contains(QStringLiteral("detail=测试状态变化"))) {
     return 88;
   }

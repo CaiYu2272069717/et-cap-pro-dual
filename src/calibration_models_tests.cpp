@@ -13,6 +13,7 @@
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtCore/QTemporaryDir>
+#include <QtGui/QColor>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QImage>
 
@@ -370,6 +371,29 @@ void testCalibrationMappingReports() {
               monocularReport.text(QStringLiteral("etcap.sample_count")) ==
                   QString::number(etcap::kCalibrationRequiredSampleCount),
           "monocular report must identify its model and plotted sample count");
+
+  // The synthetic 4×4 fixture has a marker at each of these plotted centers.
+  // Look only on the left stroke, away from the green point-number labels.
+  int targetNumber = 0;
+  for (const int y : {417, 466, 516, 565}) {
+    for (const int x : {466, 525, 585, 644}) {
+      ++targetNumber;
+      int greenPixels = 0;
+      for (int dy = -6; dy <= 6; ++dy) {
+        for (int dx = -11; dx <= -6; ++dx) {
+          const QColor pixel = monocularReport.pixelColor(x + dx, y + dy);
+          if (pixel.green() > 100 && pixel.green() - pixel.red() > 50 &&
+              pixel.green() - pixel.blue() > 40) {
+            ++greenPixels;
+          }
+        }
+      }
+      if (greenPixels < 6) {
+        std::cerr << "Missing green target ring for point " << targetNumber << '\n';
+      }
+      require(greenPixels >= 6, "the PNG must draw a green ring at each of the 16 targets");
+    }
+  }
 
   std::vector<etcap::BinocularCalibrationSample> geometrySamples;
   geometrySamples.reserve(samples.size());

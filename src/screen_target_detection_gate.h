@@ -7,12 +7,14 @@
 namespace etcap {
 
 // Limits costly screen-target recognition to fresh scene frames at 10 Hz.
+// Frames that cannot be sampled must not consume the next recognition slot.
 class ScreenTargetDetectionGate final {
 public:
   static constexpr double kMinimumIntervalSeconds = 0.100;
 
-  [[nodiscard]] bool shouldDetect(uint32_t sceneSequence, double sceneSeconds) {
-    if (sceneSequence == 0 || !std::isfinite(sceneSeconds)) {
+  [[nodiscard]] bool shouldDetect(uint32_t sceneSequence, double sceneSeconds,
+                                  bool canSample = true) {
+    if (!canSample || sceneSequence == 0 || !std::isfinite(sceneSeconds)) {
       return false;
     }
     if (sceneSequence == lastDetectedSequence_) {

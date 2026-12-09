@@ -763,6 +763,14 @@ void testAutomaticHardwareKitSelection() {
   require(detect({v1Eye, v1Scene, liteScene, liteEye1, liteEye2},
                  HardwareKit::ThreeUsbLite, true) == HardwareKit::ThreeUsbLite,
           "an already connected 3-USB Lite kit must stay sticky when Pro V1 is plugged in");
+  require(detect({v1Eye, liteScene, liteEye1, liteEye2}, HardwareKit::Unknown, true) ==
+              HardwareKit::ThreeUsbLite,
+          "an unpaired Pro eye must not take the front camera from a complete 3-USB Lite kit");
+  require(detect({v1Eye, liteScene}, HardwareKit::Unknown, true) == HardwareKit::ProV1,
+          "a Pro V1 kit alone must keep supporting the alternate 10BB:2B08 scene module");
+  require(detect({v1Eye, liteScene, liteEye1, liteEye2}, HardwareKit::ProV1, true) ==
+              HardwareKit::ProV1,
+          "a Pro V1 kit already bound to its 10BB:2B08 scene must not be preempted");
 
   // Capability-based Scene matching for alternate Pro V1 scene camera batches (different VID/PID/FriendlyName):
   etcap::CameraDeviceInfo altBatchScene{"HD 1080P Webcam Module B", "", 0x1A2B, 0x3C4D, 1, 10, "alt-scene-path"};
