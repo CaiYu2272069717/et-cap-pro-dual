@@ -1,0 +1,86 @@
+name: Windows data regression
+
+on: push
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  data-ci:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python for static and extractor checks
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.9'
+
+      - name: '1. Static checks'
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $before = $env:BEFORE_SHA
+          $beforeAvailable = $before -match '^[0-9a-f]{40}$' -and $before -notmatch '^0{40}$' -and
+            (($before | git cat-file '--batch-check=%(objecttype)') -eq 'commit')
+          if ($beforeAvailable) {
+            git diff --check $before HEAD
+          } else {
+            # New branches and force-pushes may not have a local previous commit.
+            git show --format= --check --diff-merges=first-parent HEAD
+          }
+          $yamlRules = '{extends: default, rules: {truthy: disable, document-start: disable, line-length: {max: 140}}}'
+          yamllint --strict -d $yamlRules .github/workflows/data-ci.yml
+          python -m compileall -q scripts .github/ci
+          $tokens = $parseErrors = $null
+          $script = (Resolve-Path '.github/ci/windows-ci.ps1').Path
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            $script, [ref]$tokens, [ref]$parseErrors) | Out-Null
+          if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+
+      - name: '2a. Test XDC extraction with synthetic data'
+        run: python .github/ci/test_unpack_xdc.py
+
+      - name: Cache verified dependency downloads
+        uses: actions/cache@v5
+        with:
+          path: |
+            ${{ runner.temp }}/etcap-conda-pkgs/*.conda
+            ${{ runner.temp }}/etcap-conda-pkgs/*.tar.bz2
+            ${{ runner.temp }}/etcap-conda-pkgs/urls.txt
+            .deps/cache/*.nupkg
+          key: windows-2022-x64-etcap-v1-${{ hashFiles('.github/ci/windows-64.explicit.txt', 'scripts/setup_gpu_inference.ps1') }}
+
+      - name: Restore locked x64 toolchain dependencies
+        env:
+          CONDA_PKGS_DIRS: ${{ runner.temp }}/etcap-conda-pkgs
+          CONDA_REPORT_ERRORS: 'false'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $conda = Join-Path $env:CONDA 'Scripts/conda.exe'
+          & $conda create --yes --no-default-packages --override-channels -c conda-forge `
+            --prefix (Join-Path $env:RUNNER_TEMP 'etcap-ci-env') --file .github/ci/windows-64.explicit.txt
+
+      - name: '2b. Run offline data regression tests'
+        run: |
+          ./.github/ci/windows-ci.ps1 -Phase Test `
+            -DependencyPrefix (Join-Path $env:RUNNER_TEMP 'etcap-ci-env') `
+            -BuildDir (Join-Path $env:RUNNER_TEMP 'etcap-ci-build')
+
+      - name: '3. Verify Windows Release build'
+        run: |
+          ./.github/ci/windows-ci.ps1 -Phase Build `
+            -DependencyPrefix (Join-Path $env:RUNNER_TEMP 'etcap-ci-env') `
+            -BuildDir (Join-Path $env:RUNNER_TEMP 'etcap-ci-build')
