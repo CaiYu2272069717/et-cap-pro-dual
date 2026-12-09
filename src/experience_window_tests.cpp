@@ -3,6 +3,7 @@
 #include "async_recorder.hpp"
 #include "calibration_preparation_dialog.h"
 #include "camera_capture.h"
+#include "camera_recovery_frame_gate.h"
 #include "camera_selection_policy.h"
 #include "near_eye_preview_processor.h"
 #include "pupil_labs_binocular_pipeline.h"
@@ -26,7 +27,9 @@
 #include <QtQuick/QQuickItem>
 #include <QtQuickWidgets/QQuickWidget>
 #include <QtWidgets/QApplication>
+#include <QtWidgets/QDialog>
 #include <QtWidgets/QLabel>
+#include <QtWidgets/QPlainTextEdit>
 #include <QtWidgets/QPushButton>
 
 #include <array>
@@ -1776,6 +1779,95 @@ int main(int argc, char **argv) {
     if (!summary.contains(QStringLiteral("scene_err=")) ||
         !summary.contains(QStringLiteral("eye_err="))) {
       return 329;
+    }
+  }
+  {
+    auto config = etcap::defaultApplicationLicenseConfiguration();
+    config.bypassLicenseCheck = true;
+    ExperienceWindow completionWindow(
+        false, nullptr, settingsFile, {}, functionalTestTime,
+        std::make_shared<etcap::ApplicationLicenseGuard>(std::move(config)));
+    completionWindow.suppressCameraDriverGuidanceDialogsForTest(true);
+    const std::vector<etcap::CameraDriverDeviceInfo> blockedEye{{
+        0x0BDE, 0x8076, QStringLiteral("USB\\VID_0BDE&PID_8076\\HIDDEN-EYE"),
+        QStringLiteral("USB Camera"), QStringLiteral("USBDevice"), {}, {},
+        true, QStringLiteral("WinUSB"), true}};
+    const std::vector<etcap::CameraDeviceInfo> visibleScene{
+        {"USB HDR Camera", "VISIBLE-SCENE", 0x10BB, 0x2B08, 3, 21}};
+    completionWindow.completeNativeDeviceScanForTest(blockedEye, {});
+    bool passed = true;
+    if (!completionWindow.statusNotificationTextForTest().contains(QStringLiteral("一键恢复"))) {
+      qWarning() << "The applied PnP scan lost the confirmed legacy USB driver";
+      passed = false;
+    }
+    completionWindow.completeNativeDeviceScanForTest(blockedEye, visibleScene);
+    if (!completionWindow.statusNotificationTextForTest().contains(QStringLiteral("一键恢复"))) {
+      qWarning() << "Finding the scene camera masked the blocked eye camera";
+      passed = false;
+    }
+
+    QTemporaryDir output;
+    const QString active = output.filePath(QStringLiteral("下一段原始录制"));
+    const QString saved = output.filePath(QStringLiteral("已保存.xdc"));
+    QFile savedFile(saved);
+    if (!output.isValid() || !savedFile.open(QIODevice::WriteOnly) || savedFile.write("XDC") != 3) {
+      return 330;
+    }
+    savedFile.close();
+    if (completionWindow.completeRecordingPackageForTest(active, saved, false) != active ||
+        completionWindow.findChild<QDialog *>(QStringLiteral("recordingCompletionDialog"))) {
+      qWarning() << "A failed save was reported as complete";
+      passed = false;
+    }
+    if (completionWindow.completeRecordingPackageForTest(active, saved, true) != active) {
+      qWarning() << "Finishing the previous XDC changed the active recording path";
+      passed = false;
+    }
+    const auto *dialog = completionWindow.findChild<QDialog *>(
+        QStringLiteral("recordingCompletionDialog"));
+    const auto *path = dialog ? dialog->findChild<QPlainTextEdit *>(
+                                    QStringLiteral("recordingSavedPath")) : nullptr;
+    if (!path || QDir::fromNativeSeparators(path->toPlainText()) != saved || dialog->isModal()) {
+      qWarning() << "Completed recording did not show the final XDC file in a modeless report";
+      passed = false;
+    }
+    for (const auto &[name, value] : {std::pair{"recordingDuration", "01:01:01.234"},
+                                      std::pair{"recordingFrameCount0", "1827"},
+                                      std::pair{"recordingFrameCount1", "14597"}}) {
+      const auto *label = dialog ? dialog->findChild<QLabel *>(QString::fromLatin1(name)) : nullptr;
+      if (!label || label->text() != QString::fromLatin1(value)) {
+        qWarning() << "Wrong recording metric" << name;
+        passed = false;
+      }
+    }
+    if (!passed) {
+      return 331;
+    }
+  }
+  {
+    Snapshot frame;
+    frame.hasFrame = true;
+    frame.jpeg = QByteArrayLiteral("MJPG");
+    frame.directShowDevicePath = R"(\\?\usb#vid_0bde&pid_8076&mi_00#eye#{capture}\global)";
+    frame.steadySeconds = 10.0;
+    // An already cached frame is not evidence of a successful rebind.
+    if (etcap::freshNativeRecoveryFrame(frame, 10.0, 10.1) ||
+        etcap::freshNativeRecoveryFrame(frame, 9.0, 13.0) ||
+        !etcap::freshNativeRecoveryFrame(frame, 9.0, 10.1) ||
+        etcap::freshNativeRecoveryFrame(Snapshot{}, 9.0, 10.1)) {
+      return 332;
+    }
+    const QString scene = QStringLiteral("USB\\VID_10BB&PID_2B08\\TARGET-SCENE");
+    const QString eye = QStringLiteral("USB\\VID_0BDE&PID_8076\\TARGET-EYE");
+    const QString eyeSibling = QStringLiteral("USB\\VID_0BDE&PID_8076\\OTHER-EYE");
+    const QString videoInterface = QStringLiteral("USB\\VID_0BDE&PID_8076&MI_00\\VIDEO-EYE");
+    const QStringList targets{scene, eye};
+    if (etcap::nativeRecoveryFramesCoverTargets(targets, {{scene}, {eyeSibling}}) ||
+        etcap::nativeRecoveryFramesCoverTargets(targets, {{scene}, {}}) ||
+        etcap::nativeRecoveryFramesCoverTargets(targets, {{scene}, {eye}, {eye}}) ||
+        !etcap::nativeRecoveryFramesCoverTargets(targets, {{scene.toLower()}, {videoInterface, eye}}) ||
+        etcap::nativeRecoveryFramesCoverTargets({}, {{scene}, {eye}})) {
+      return 333;
     }
   }
   return 0;

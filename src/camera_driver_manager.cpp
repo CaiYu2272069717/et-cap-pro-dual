@@ -24,7 +24,6 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#include <shellapi.h>
 #include <initguid.h>
 #include <devpkey.h>
 #include <setupapi.h>
@@ -476,81 +475,6 @@ bool launchCameraDriverInstaller(
   process.setArguments(invocation.arguments);
   process.setProcessEnvironment(invocation.environment);
   return process.startDetached();
-}
-
-std::filesystem::path findRestoreUvcDriverScript() {
-  std::vector<std::filesystem::path> roots;
-  const QString applicationDirectory = QCoreApplication::applicationDirPath();
-  if (!applicationDirectory.isEmpty()) {
-    std::filesystem::path root(applicationDirectory.toStdWString());
-    roots.push_back(root);
-    roots.push_back(root.parent_path());
-    roots.push_back(root.parent_path().parent_path());
-  }
-
-  for (const std::filesystem::path &root : roots) {
-    const std::array<std::filesystem::path, 3> candidates{
-        root / "tools" / "restore_uvc_driver.ps1",
-        root / "scripts" / "restore_uvc_driver.ps1",
-        root / "restore_uvc_driver.ps1",
-    };
-    for (const std::filesystem::path &candidate : candidates) {
-      std::error_code canonicalError;
-      const std::filesystem::path canonicalCandidate =
-          std::filesystem::weakly_canonical(candidate, canonicalError);
-      if (!canonicalError && fileExists(canonicalCandidate)) {
-        return canonicalCandidate;
-      }
-    }
-  }
-  return {};
-}
-
-bool launchRestoreUvcDriverScript(const std::filesystem::path &script, QString *error) {
-  if (!fileExists(script)) {
-    if (error != nullptr) {
-      *error = QStringLiteral("未找到原生驱动恢复脚本（tools/restore_uvc_driver.ps1）");
-    }
-    return false;
-  }
-#ifdef _WIN32
-  std::error_code canonicalError;
-  const std::filesystem::path canonicalScript =
-      std::filesystem::weakly_canonical(script, canonicalError);
-  const std::filesystem::path targetScript = canonicalError ? script : canonicalScript;
-  const QString systemDirectory = windowsSystemDirectoryPath();
-  const QString powershellExe =
-      systemDirectory.isEmpty()
-          ? QStringLiteral("powershell.exe")
-          : (systemDirectory + QStringLiteral("\\WindowsPowerShell\\v1.0\\powershell.exe"));
-  const QString scriptNative = QString::fromStdWString(targetScript.wstring());
-  const QString params =
-      QStringLiteral("-NoProfile -ExecutionPolicy Bypass -File \"%1\"").arg(scriptNative);
-  const QString workDir = QString::fromStdWString(targetScript.parent_path().wstring());
-
-  const std::wstring exeW = powershellExe.toStdWString();
-  const std::wstring paramsW = params.toStdWString();
-  const std::wstring workDirW = workDir.toStdWString();
-  const HINSTANCE handle = ShellExecuteW(
-      nullptr, L"runas", exeW.c_str(), paramsW.c_str(), workDirW.c_str(), SW_SHOWNORMAL);
-  if (reinterpret_cast<INT_PTR>(handle) <= 32) {
-    const DWORD lastErr = GetLastError();
-    if (error != nullptr) {
-      if (lastErr == ERROR_CANCELLED) {
-        *error = QStringLiteral("已取消管理员授权，未能启动驱动恢复工具");
-      } else {
-        *error = QStringLiteral("启动驱动恢复工具失败（错误码 %1）").arg(lastErr);
-      }
-    }
-    return false;
-  }
-  return true;
-#else
-  if (error != nullptr) {
-    *error = QStringLiteral("当前操作系统不支持 Windows 驱动恢复脚本");
-  }
-  return false;
-#endif
 }
 
 }  // namespace etcap

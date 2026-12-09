@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -89,6 +90,7 @@ struct Snapshot {
   bool hasFrame = false;
   bool hasCaptureTime = false;
   std::string error;
+  std::string directShowDevicePath;
 };
 
 struct RecordingStats {
@@ -141,7 +143,8 @@ private:
   void runLibUvc();
   void onRawFrame(const char *data, size_t bytes, uint32_t width, uint32_t height,
                   uint32_t rawSequence, bool sequenceAuthoritative,
-                  double steadySec, double wallUtcSec, double captureSec, bool hasCaptureTime);
+                  double steadySec, double wallUtcSec, double captureSec, bool hasCaptureTime,
+                  std::string_view directShowDevicePath = {});
   void setError(const std::string &error);
   void setDisconnected(const std::string &error);
   void waitForReconnectRetry();

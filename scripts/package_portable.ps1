@@ -14,6 +14,17 @@ $AppDir = Join-Path $OutputDir "app"
 if (!(Test-Path (Join-Path $BinDir "et_cap_qt.exe"))) {
   throw "build\bin\et_cap_qt.exe not found. Please build Release first."
 }
+$helper = Join-Path $BinDir "camera_driver_restore.exe"
+if (!(Test-Path $helper)) { throw "Native camera recovery helper is missing. Rebuild Release first." }
+$helperDigest = (Get-FileHash $helper -Algorithm SHA256).Hash.ToLowerInvariant()
+$hashHeader = Join-Path $RepoRoot "build\generated\native_camera_recovery_hash.h"
+if (!(Test-Path $hashHeader) -or !(Get-Content $hashHeader -Raw).Contains($helperDigest)) {
+  throw "Recovery helper does not match the CMake-generated application pin. Rebuild Release first."
+}
+$appBytes = [IO.File]::ReadAllBytes((Join-Path $BinDir "et_cap_qt.exe"))
+if (![Text.Encoding]::ASCII.GetString($appBytes).Contains($helperDigest)) {
+  throw "Application does not contain the current recovery helper digest. Rebuild the app first."
+}
 if (!(Test-Path (Join-Path $CondaPrefix "Library\bin\Qt6Core.dll"))) {
   throw "Qt6 runtime prefix not found: $CondaPrefix"
 }
@@ -22,9 +33,8 @@ Write-Host "=== 1. Preparing portable directory: $OutputDir ==="
 if (Test-Path $OutputDir) { Remove-Item $OutputDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $AppDir, "$AppDir\assets", "$AppDir\config", "$OutputDir\tools" | Out-Null
 
-# Copy main executables and DirectML runtime (NEVER copy keys/ private key or static license.json;
-# customer build uses Scheme B first-launch automatic 7-day trial + renewal code).
-foreach ($f in @("et_cap_qt.exe", "onnx_gpu_smoke.exe", "dshow_native_smoke.exe",
+# Copy app tools and DirectML runtime, never the issuer, a private key, or a customer license.
+foreach ($f in @("et_cap_qt.exe", "camera_driver_restore.exe", "onnx_gpu_smoke.exe", "dshow_native_smoke.exe",
                  "onnxruntime.dll", "onnxruntime_providers_shared.dll", "DirectML.dll",
                  "NotoSansCJKsc-Regular.otf", "JetBrainsMono-Regular.ttf")) {
   $src = Join-Path $BinDir $f
@@ -43,9 +53,6 @@ Copy-Item (Join-Path $BinDir "config\*") "$AppDir\config\" -Force
 Copy-Item (Join-Path $RepoRoot "scripts\analyze_session_quality.py") "$OutputDir\tools\analyze_session_quality.py" -Force
 if (Test-Path (Join-Path $RepoRoot "scripts\unpack_xdc.py")) {
   Copy-Item (Join-Path $RepoRoot "scripts\unpack_xdc.py") "$OutputDir\tools\unpack_xdc.py" -Force
-}
-if (Test-Path (Join-Path $RepoRoot "scripts\restore_uvc_driver.ps1")) {
-  Copy-Item (Join-Path $RepoRoot "scripts\restore_uvc_driver.ps1") "$OutputDir\tools\restore_uvc_driver.ps1" -Force
 }
 foreach ($notice in @("THIRD_PARTY_NOTICES.md")) {
   $p = Join-Path $RepoRoot $notice
@@ -201,14 +208,6 @@ function Make-PortableLaunch($extraArgs) {
 }
 
 Write-Bat (Join-Path $OutputDir "启动采集软件.bat") (Make-PortableLaunch "")
-Write-Bat (Join-Path $OutputDir "恢复相机原生驱动.bat") @(
-  '@echo off',
-  'setlocal',
-  'set "ROOT=%~dp0"',
-  'if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"',
-  'powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\tools\restore_uvc_driver.ps1"',
-  'endlocal'
-)
 
 $readmeLines = @(
   'XDCLAB Eye Tracking Pro 特供版（Windows 独立版）使用说明',
@@ -226,7 +225,7 @@ $readmeLines = @(
   '2. 点击【校准】按钮：输入被试编号，多显示器环境下各屏幕左上角会显示编号标识，选好屏幕后进入 16 点（4×4 随机顺序）校准。',
   '3. 校准完成后直接点击右上角录制即可开始正式采集；停录后后台低优先级打包为单个 .xdc（内含数据与质量报告，命名如 Pro20261205172030001.xdc），自动清理临时文件，不阻塞下一次录制。',
   '4. 点击右侧【设置】图标可自定义注视点颜色及开关“免校准直录（原始模式）”；遇到相机或运行异常可在右下角【i（软件信息）】点击“反馈问题”一键打包诊断日志。',
-  '5. 若电脑此前装过旧版 libuvc 眼动软件导致新版无法识别相机，请双击【恢复相机原生驱动.bat】移除旧版 libusbK/WinUSB 驱动，拔插眼镜 USB 后即可自动连接。'
+  '5. 若旧版 libusbK/WinUSB/libusb0 驱动遮蔽相机，请在采集软件内使用“恢复原生相机驱动”，确认当前设备并授权；仅定向改绑兼容微软驱动，不删除共享驱动包。取消、失败或需重启不等于恢复成功，以重新检测到各路新画面为准。'
 )
 [System.IO.File]::WriteAllText((Join-Path $OutputDir "使用说明.txt"), (($readmeLines -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
 

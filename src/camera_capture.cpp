@@ -796,7 +796,7 @@ void CameraCapture::runDirectShow() {
     std::atomic<double> streamRunReadySeconds{openAttemptStartSeconds};
     const bool started = backend.start(
         cfg,
-        [this, &receivedAnyFrame, &loggedFirstFrame, &sessionFrameCount,
+        [this, &receivedAnyFrame, &loggedFirstFrame, &sessionFrameCount, &devicePath,
          openAttemptStartSeconds, &streamRunReadySeconds, usedCachedPath](const etcap::RawFrameView &view) {
           receivedAnyFrame.store(true, std::memory_order_relaxed);
           sessionFrameCount.fetch_add(1, std::memory_order_relaxed);
@@ -817,7 +817,7 @@ void CameraCapture::runDirectShow() {
           // DirectShow sample time is graph-local; leave hasCaptureTime=false so
           // scene_gaze_export aligns Scene and Eye on the unified host steady_clock.
           onRawFrame(view.data, view.bytes, view.width, view.height, view.sequence, false,
-                     view.steadySeconds, view.wallUtcSeconds, 0.0, false);
+                      view.steadySeconds, view.wallUtcSeconds, 0.0, false, devicePath);
         },
         [&backendError](const std::string &err) { backendError = err; });
 
@@ -972,9 +972,10 @@ void CameraCapture::runLibUvc() {
 }
 
 void CameraCapture::onRawFrame(const char *data, size_t bytes, uint32_t width, uint32_t height,
-                               uint32_t rawSequence, bool sequenceAuthoritative,
-                               double steadySec, double wallUtcSec,
-                               double captureSec, bool hasCaptureTime) {
+                                uint32_t rawSequence, bool sequenceAuthoritative,
+                                double steadySec, double wallUtcSec,
+                                double captureSec, bool hasCaptureTime,
+                                std::string_view directShowDevicePath) {
   if (data == nullptr || bytes == 0) {
     return;
   }
@@ -1008,6 +1009,9 @@ void CameraCapture::onRawFrame(const char *data, size_t bytes, uint32_t width, u
     snapshot_.bytes = bytes;
     snapshot_.hasFrame = true;
     snapshot_.error.clear();
+    if (snapshot_.directShowDevicePath != directShowDevicePath) {
+      snapshot_.directShowDevicePath.assign(directShowDevicePath);
+    }
   }
 
   lastFrameSeconds_.store(monotonicSteady);

@@ -118,6 +118,11 @@ public:
   [[nodiscard]] bool sceneStatusTextVisibleForTest() const;
   void openDeviceForTest();
   void setDriverDevicesForTest(std::vector<etcap::CameraDriverDeviceInfo> devices);
+  void completeNativeDeviceScanForTest(std::vector<etcap::CameraDriverDeviceInfo> devices,
+                                       std::vector<etcap::CameraDeviceInfo> visibleCameras);
+  [[nodiscard]] QString completeRecordingPackageForTest(const QString &activePath,
+                                                       const QString &finishedPath,
+                                                       bool saved);
   void selectDriverDeviceForTest(const QString &key);
   [[nodiscard]] bool cameraDriverControlsVisibleForTest() const;
   [[nodiscard]] bool cameraDriverInstallAvailableForTest() const;

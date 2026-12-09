@@ -154,7 +154,47 @@ if(MSVC)
 endif()
 
 include(CTest)
+if(WIN32)
+  if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "Native camera recovery requires an x64 Windows build")
+  endif()
+  if(MSVC AND NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+    message(FATAL_ERROR "Native camera recovery requires the x64 MSVC toolchain")
+  endif()
+  # Same read-only implementation, separate CRT variants for the Qt client and /MT helper.
+  add_library(native_camera_recovery_read STATIC src/native_camera_recovery_windows.cpp)
+  add_library(native_camera_recovery_read_helper STATIC src/native_camera_recovery_windows.cpp)
+  foreach(target native_camera_recovery_read native_camera_recovery_read_helper)
+    target_include_directories(${target} PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(${target} PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(${target} PUBLIC setupapi cfgmgr32)
+    if(MSVC)
+      target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8)
+    endif()
+  endforeach()
+  add_executable(camera_driver_restore src/native_camera_recovery_helper.cpp)
+  target_link_libraries(camera_driver_restore PRIVATE native_camera_recovery_read_helper newdev advapi32)
+  if(MSVC)
+    set_property(TARGET native_camera_recovery_read_helper camera_driver_restore PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(camera_driver_restore PRIVATE /W4 /permissive- /utf-8)
+    target_link_options(camera_driver_restore PRIVATE /DEPENDENTLOADFLAG:0x800 "/MANIFESTUAC:level='asInvoker' uiAccess='false'")
+  endif()
+  set(ETCAP_NATIVE_RECOVERY_HASH "${CMAKE_CURRENT_BINARY_DIR}/generated/native_camera_recovery_hash.h")
+  add_custom_command(OUTPUT "${ETCAP_NATIVE_RECOVERY_HASH}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
+    COMMAND ${CMAKE_COMMAND} "-DHELPER=$<TARGET_FILE:camera_driver_restore>" "-DOUTPUT=${ETCAP_NATIVE_RECOVERY_HASH}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/hash_native_camera_recovery.cmake"
+    DEPENDS camera_driver_restore "${CMAKE_CURRENT_SOURCE_DIR}/cmake/hash_native_camera_recovery.cmake"
+    VERBATIM)
+endif()
 if(BUILD_TESTING)
+  add_executable(native_camera_recovery_policy_tests src/native_camera_recovery_policy_tests.cpp)
+  target_include_directories(native_camera_recovery_policy_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  if(MSVC)
+    target_compile_options(native_camera_recovery_policy_tests PRIVATE /W4 /permissive- /utf-8)
+  endif()
+  add_test(NAME native_camera_recovery_policy_tests COMMAND native_camera_recovery_policy_tests)
+
   add_executable(uvc_camera_profiles_test src/uvc_camera_profiles_test.cpp)
   target_link_libraries(uvc_camera_profiles_test PRIVATE uvc_camera_profiles)
   if(MSVC)
@@ -191,6 +231,29 @@ if(NOT OpenCV_FOUND)
 endif()
 
 find_package(Qt6 QUIET COMPONENTS Widgets Svg Qml Quick QuickControls2 QuickWidgets Network)
+if(Qt6_FOUND)
+  add_library(native_camera_recovery_client STATIC src/native_camera_recovery_client.cpp)
+  target_include_directories(native_camera_recovery_client PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(native_camera_recovery_client PUBLIC Qt6::Core)
+  if(WIN32)
+    target_sources(native_camera_recovery_client PRIVATE "${ETCAP_NATIVE_RECOVERY_HASH}")
+    target_include_directories(native_camera_recovery_client PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    target_link_libraries(native_camera_recovery_client PRIVATE native_camera_recovery_read shell32 ole32)
+  endif()
+  if(MSVC)
+    target_compile_options(native_camera_recovery_client PRIVATE /W4 /permissive- /utf-8)
+  endif()
+  if(BUILD_TESTING AND WIN32)
+    add_executable(native_camera_recovery_safety_tests src/native_camera_recovery_safety_tests.cpp)
+    target_link_libraries(native_camera_recovery_safety_tests PRIVATE native_camera_recovery_client advapi32)
+    target_compile_options(native_camera_recovery_safety_tests PRIVATE /W4 /permissive- /utf-8)
+    add_test(NAME native_camera_recovery_safety_tests COMMAND native_camera_recovery_safety_tests)
+    if(ETCAP_RUNTIME_PREFIX)
+      set_tests_properties(native_camera_recovery_safety_tests PROPERTIES
+        ENVIRONMENT "PATH=${ETCAP_RUNTIME_PREFIX}/bin")
+    endif()
+  endif()
+endif()
 
 if(OpenCV_FOUND)
   add_library(pye3d_core STATIC src/pye3d_core.cpp)
@@ -340,6 +403,7 @@ if(Qt6_FOUND AND OpenCV_FOUND)
   etcap_apply_app_icon(et_cap_qt)
 
   target_link_libraries(et_cap_qt PRIVATE
+    native_camera_recovery_client
     application_license
     Qt6::Widgets
     Qt6::Svg
@@ -611,6 +675,7 @@ if(Qt6_FOUND AND OpenCV_FOUND)
       resources/calibration_guidance.qrc
     )
     target_link_libraries(et_capture_ui_smoke PRIVATE
+      native_camera_recovery_client
       application_license
       Qt6::Widgets
       Qt6::Svg

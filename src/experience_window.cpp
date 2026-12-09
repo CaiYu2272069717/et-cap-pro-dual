@@ -8,16 +8,19 @@
 #include "calibration_models.h"
 #include "calibration_target_window.h"
 #include "calibration_targets.h"
+#include "camera_backend.hpp"
 #include "camera_capture.h"
 #include "camera_driver_manager.h"
 #include "camera_driver_policy.h"
 #include "camera_error_policy.h"
+#include "camera_recovery_frame_gate.h"
 #include "camera_selection_policy.h"
 #include "camera_operation_gate.h"
 #include "dialog_theme.h"
 #include "et_qt_overlay.h"
 #include "organic_gaze_overlay.h"
 #include "eye_channel_auto_assignment.h"
+#include "native_camera_recovery_client.h"
 #include "near_eye_detection_status.h"
 #include "near_eye_preview_processor.h"
 #include "near_eye_preview_sync.h"
@@ -30,6 +33,7 @@
 #include "recording_session_path.h"
 #include "scene_gaze_export.h"
 #include "screen_target_detection_gate.h"
+#include "session_completion_dialog.h"
 #include "window_chrome.h"
 
 #include <QtCore/QDateTime>
@@ -113,6 +117,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <cfgmgr32.h>
+#include <setupapi.h>
 #endif
 
 namespace etcap {
@@ -196,6 +202,9 @@ constexpr int kDriverGuidanceRefreshDelayMs = 1200;
 constexpr int kPanelFadeDurationMs = 180;
 constexpr int kTransientNotificationDurationMs = 5000;
 constexpr int kStickyActionFeedbackDurationMs = 6000;
+constexpr int kNativeRecoveryFrameTimeoutMs = 16000;
+constexpr int kNativeRecoveryNoticeMs = 16000;
+constexpr qsizetype kMaxNativeRecoveryTargets = 8;
 constexpr int kApplicationLicensePollIntervalMs = 1000;
 constexpr int kEyePreviewScaleMinPercent = 60;
 constexpr int kEyePreviewScaleMaxPercent = 150;
@@ -234,8 +243,63 @@ struct CameraDeviceRefreshResult {
   std::vector<etcap::CameraDeviceInfo> cameraDevices;
   bool driverScanComplete = false;
   bool libuvcAccessBlocked = false;
+  bool nativeDirectShow = false;
+  QString nativeProbeError;
   QString error;
 };
+
+[[nodiscard]] QStringList usbInstanceOwnersForCapturePath(const std::string &rawPath) {
+#ifdef Q_OS_WIN
+  const QString path = QString::fromStdString(etcap::canonicalDirectShowDevicePath(rawPath));
+  if (!path.startsWith(QStringLiteral("\\\\?\\usb#"))) {
+    return {};
+  }
+  const std::wstring link = path.toStdWString();
+  const HDEVINFO devices = SetupDiCreateDeviceInfoList(nullptr, nullptr);
+  if (devices == INVALID_HANDLE_VALUE) {
+    return {};
+  }
+  SP_DEVICE_INTERFACE_DATA interfaceData{};
+  interfaceData.cbSize = sizeof(interfaceData);
+  SP_DEVINFO_DATA device{};
+  device.cbSize = sizeof(device);
+  DWORD requiredSize = 0;
+  // SetupAPI documents that devinfo is filled on ERROR_INSUFFICIENT_BUFFER
+  // when only DevInst is requested, without parsing the symbolic link.
+  const bool resolved =
+      SetupDiOpenDeviceInterfaceW(devices, link.c_str(), 0, &interfaceData) &&
+      !SetupDiGetDeviceInterfaceDetailW(devices, &interfaceData, nullptr, 0,
+                                        &requiredSize, &device) &&
+      GetLastError() == ERROR_INSUFFICIENT_BUFFER;
+  QStringList owners;
+  if (resolved && !(interfaceData.Flags & SPINT_REMOVED)) {
+    const auto readId = [](DEVINST node) {
+      wchar_t id[MAX_DEVICE_ID_LEN]{};
+      return CM_Get_Device_IDW(node, id, MAX_DEVICE_ID_LEN, 0) == CR_SUCCESS
+                 ? QString::fromWCharArray(id).toUpper()
+                 : QString();
+    };
+    const QString id = readId(device.DevInst);
+    if (id.startsWith(QStringLiteral("USB\\VID_"))) {
+      owners.append(id);
+      DEVINST parent{};
+      if (id.section(QLatin1Char('\\'), 1, 1).contains(QStringLiteral("&MI_")) &&
+          CM_Get_Parent(&parent, device.DevInst, 0) == CR_SUCCESS) {
+        const QString parentId = readId(parent);
+        // A composite USB parent has the same VID/PID as its video child.
+        if (parentId.left(21) == id.left(21)) {
+          owners.append(parentId);
+        }
+      }
+    }
+  }
+  SetupDiDestroyDeviceInfoList(devices);
+  return owners;
+#else
+  (void)rawPath;
+  return {};
+#endif
+}
 
 struct NearEyeProcessorStartupResult {
   std::uint64_t generation = 0;
@@ -1489,7 +1553,7 @@ public:
     driverDeviceScanTimer_.setInterval(kDriverDeviceScanIntervalMs);
     connect(&driverDeviceScanTimer_, &QTimer::timeout, this, [this] {
       if (!etcap::periodicDriverScanAllowed(
-              active_, demoMode_, cameraConfigurationLocked())) {
+              active_, demoMode_, deviceDiscoveryPaused())) {
         return;
       }
       if (cameraDevicesInjectedForTest_ || driverDevicesInjectedForTest_) {
@@ -1523,6 +1587,9 @@ public:
       return;
     }
     active_ = true;
+    if (nativeRecoveryVerification_.isValid()) {
+      nativeRecoveryVerification_.restart();
+    }
     activationWorkStarted_ = false;
     actionFeedback_ = QStringLiteral("正在扫描可用设备");
     clearCameraReadiness();
@@ -1581,7 +1648,13 @@ public:
     }
     stopCalibrationRawRecording();
     calibrationSessionDir_.clear();
-    stopRecording();
+    stopRecording(false);
+    for (auto *dialog : findChildren<QDialog *>(Qt::FindDirectChildrenOnly)) {
+      if (dialog->objectName() == QStringLiteral("calibrationCompletionDialog") ||
+          dialog->objectName() == QStringLiteral("recordingCompletionDialog")) {
+        dialog->close();
+      }
+    }
     eyeChannelClassifierWorker_.cancelRound();
     stopNearEyeProcessor();
     if (!demoMode_) {
@@ -2068,6 +2141,49 @@ public:
     driverDevicesInjectedForTest_ = true;
     setDriverDevices(std::move(devices));
     update();
+  }
+
+  void completeNativeDeviceScanForTest(std::vector<etcap::CameraDriverDeviceInfo> devices,
+                                       std::vector<etcap::CameraDeviceInfo> visibleCameras) {
+    const bool wasActive = std::exchange(active_, true);
+    std::promise<CameraDeviceRefreshResult> scan;
+    CameraDeviceRefreshResult result;
+    result.driverScanComplete = true;
+    result.nativeDirectShow = true;
+    result.driverDevices = std::move(devices);
+    result.cameraDevices = std::move(visibleCameras);
+    scan.set_value(std::move(result));
+    auto previousScan = std::exchange(deviceRefreshFuture_, scan.get_future());
+    const auto previousGeneration = std::exchange(deviceRefreshFutureGeneration_,
+                                                  deviceRefreshGeneration_);
+    pollBackgroundDeviceRefresh();
+    active_ = wasActive;
+    deviceRefreshFuture_ = std::move(previousScan);
+    deviceRefreshFutureGeneration_ = previousGeneration;
+    refreshStatus();
+  }
+
+  [[nodiscard]] QString completeRecordingPackageForTest(const QString &activePath,
+                                                        const QString &finishedPath,
+                                                        bool saved) {
+    const bool wasActive = std::exchange(active_, true);
+    const QString previousPath = std::exchange(recordingPath_, activePath);
+    PackagingCompletion completion;
+    completion.result.ok = saved;
+    completion.result.xdcPath = std::filesystem::path(finishedPath.toStdWString());
+    completion.result.outputDirectory = completion.result.xdcPath.parent_path();
+    completion.result.retainedSessionPath = completion.result.outputDirectory;
+    completion.result.error = saved ? QString() : QStringLiteral("Synthetic write failure");
+    completion.summary.durationMs = 3661234;
+    completion.summary.channels = {{QStringLiteral("前视相机"), 1827},
+                                   {QStringLiteral("右近眼相机"), 14597}};
+    {
+      std::lock_guard<std::mutex> lock(packagingMutex_);
+      packagingCompleted_.push_back(std::move(completion));
+    }
+    pollPackaging(false);
+    active_ = wasActive;
+    return std::exchange(recordingPath_, previousPath);
   }
 
   void selectDriverDeviceForTest(const QString &key) {
@@ -2813,8 +2929,43 @@ private:
            stickyActionFeedbackElapsed_.elapsed() < kStickyActionFeedbackDurationMs;
   }
 
+  [[nodiscard]] bool nativeRecoveryBusy() const {
+    return nativeRecoveryFuture_.valid() || nativeRecoveryVerification_.isValid();
+  }
+
+  [[nodiscard]] bool usesNativeDirectShow() const {
+    return etcap::preferNativeDirectShowCapture() && !driverDevicesInjectedForTest_;
+  }
+
+  [[nodiscard]] bool deviceDiscoveryPaused() const {
+    return recording_ || calibrationRunning() || nativeRecoveryFuture_.valid();
+  }
+
   [[nodiscard]] bool legacyDriverRestoreNeeded() const {
-    return !capturePipelineStarted_ && !legacyLibusbBlockingDevices_.isEmpty();
+    return !cameraConfigurationLocked() && !legacyLibusbBlockingDevices_.isEmpty();
+  }
+
+  [[nodiscard]] QStringList nativeRecoveryCandidateIds() const {
+    QStringList ids;
+    for (const auto &device : nativeRecoveryCandidates_) {
+      ids.append(etcap::cameraDriverDeviceKey(device));
+    }
+    ids.sort();
+    ids.removeDuplicates();
+    return ids;
+  }
+
+  [[nodiscard]] bool nativeRecoveryNoticeActive() const {
+    return nativeRecoveryNoticeClock_.isValid() &&
+           nativeRecoveryNoticeClock_.elapsed() < kNativeRecoveryNoticeMs;
+  }
+
+  void setNativeRecoveryNotice(const QString &message) {
+    nativeRecoveryNotice_ = message;
+    nativeRecoveryNoticeClock_.restart();
+    qCInfo(kAppLog).noquote() << QStringLiteral("Native camera recovery: %1").arg(message);
+    refreshStatus();
+    update();
   }
 
   [[nodiscard]] QRectF activeBannerButtonRect() const {
@@ -2830,93 +2981,186 @@ private:
   }
 
   void runOneClickRestoreUvcDriver() {
-    qCInfo(kAppLog).noquote()
-        << QStringLiteral("User clicked in-app one-click UVC driver restore (blocked=%1)")
-               .arg(legacyLibusbBlockingDevices_.join(QStringLiteral(", ")));
-    const std::filesystem::path script = etcap::findRestoreUvcDriverScript();
-    QString launchError;
-    if (!etcap::launchRestoreUvcDriverScript(script, &launchError)) {
-      qCWarning(kAppLog).noquote()
-          << QStringLiteral("In-app UVC driver restore launch failed: %1").arg(launchError);
-      setStickyActionFeedback(launchError);
-      QMessageBox::warning(
-          this, QStringLiteral("无法自动启动驱动恢复工具"),
-          QStringLiteral("%1\n\n你也可以手动处理：打开「设备管理器」→ 展开「libusbK USB Devices」"
-                         "→ 右键卸载眼镜摄像头设备并勾选“尝试删除此设备的驱动程序”→ 重新插拔 USB。")
-              .arg(launchError));
-      update();
+    if (!active_ || demoMode_ || driverDevicesInjectedForTest_ || nativeRecoveryConfirming_ ||
+        !legacyDriverRestoreNeeded()) {
       return;
     }
-    setStickyActionFeedback(
-        QStringLiteral("已启动原生驱动恢复工具，请在管理员窗口完成后重新插拔眼镜 USB"));
+    const QStringList ids = nativeRecoveryCandidateIds();
+    if (ids.isEmpty() || ids.size() > kMaxNativeRecoveryTargets) {
+      setNativeRecoveryNotice(QStringLiteral("无法确认恢复范围，请只连接当前要恢复的一副眼镜后重试。"));
+      return;
+    }
+
+    QMessageBox dialog(QMessageBox::Question, QStringLiteral("一键恢复相机驱动"),
+                       QStringLiteral("检测到 %1 个眼镜相机设备仍在使用旧版驱动。\n\n"
+                                      "只为下列设备重新绑定 Windows 原生驱动，不删除驱动包或修改其他设备。"
+                                      "需要你确认 Windows 管理员授权；完成后软件会自动检测新画面。\n\n%2")
+                           .arg(ids.size())
+                           .arg(legacyLibusbBlockingDevices_.join(QLatin1Char('\n'))),
+                       QMessageBox::NoButton, this);
+    dialog.setTextFormat(Qt::PlainText);
+    dialog.setDetailedText(ids.join(QLatin1Char('\n')));
+    auto *later = dialog.addButton(QStringLiteral("暂不恢复"), QMessageBox::RejectRole);
+    auto *confirm = dialog.addButton(QStringLiteral("恢复并检测"), QMessageBox::AcceptRole);
+    dialog.setDefaultButton(later);
+    dialog.setEscapeButton(later);
+    nativeRecoveryConfirming_ = true;
+    dialog.exec();
+    nativeRecoveryConfirming_ = false;
+    if (dialog.clickedButton() != confirm || !active_ || cameraConfigurationLocked()) {
+      return;
+    }
+    if (ids != nativeRecoveryCandidateIds()) {
+      setNativeRecoveryNotice(QStringLiteral("待恢复设备列表已变化，请重新确认后再试。"));
+      return;
+    }
+    ++deviceRefreshGeneration_;
+    ++driverScanGeneration_;
+    pauseStreamsForDriverInstall();
+    nativeRecoveryFrameFloor_ = etcap::nowSteadySeconds();
+    nativeRecoveryTargets_ = ids;
+    nativeRecoveryNoticeClock_.invalidate();
+    try {
+      nativeRecoveryFuture_ = etcap::startNativeCameraRecovery(ids);
+    } catch (const std::exception &error) {
+      qCWarning(kAppLog).noquote() << "Cannot start native camera recovery:" << error.what();
+    }
+    if (!nativeRecoveryFuture_.valid()) {
+      streamsPausedForDriverInstall_ = false;
+      nativeRecoveryTargets_.clear();
+      setNativeRecoveryNotice(QStringLiteral("无法启动驱动恢复工具。"));
+      beginBackgroundDeviceRefresh(false);
+    }
+    refreshStatus();
     update();
   }
 
   void maybePromptLegacyDriverRestore() {
     if (legacyDriverPromptShown_ || !legacyDriverRestoreNeeded() ||
-        demoMode_ || driverGuidanceDialogsSuppressedForTest_ || !isVisible()) {
+        demoMode_ || driverGuidanceDialogsSuppressedForTest_ || !isVisible() ||
+        nativeRecoveryNoticeActive() || QApplication::activeModalWidget() != nullptr) {
       return;
     }
     legacyDriverPromptShown_ = true;
-    const QString deviceList = legacyLibusbBlockingDevices_.join(QStringLiteral("、"));
-    const int count = legacyLibusbBlockingDevices_.size();
-    QTimer::singleShot(0, this, [this, count, deviceList] {
-      if (!legacyDriverRestoreNeeded() || demoMode_) {
-        return;
+    QTimer::singleShot(0, this, [this] { runOneClickRestoreUvcDriver(); });
+  }
+
+  void setNativeRecoveryCandidates(std::vector<etcap::CameraDriverDeviceInfo> devices) {
+    nativeRecoveryCandidates_.clear();
+    legacyLibusbBlockingDevices_.clear();
+    for (auto &device : devices) {
+      if (!device.blocksNativeDirectShow || etcap::cameraDriverDeviceKey(device).isEmpty()) {
+        continue;
       }
-      QDialog dialog(this);
-      dialog.setWindowTitle(QStringLiteral("检测到旧版相机驱动占用"));
-      dialog.setModal(true);
-      dialog.setFixedWidth(480);
-      dialog.setStyleSheet(QStringLiteral(
-          "QDialog{background:#121214;color:#f2f2f3;font-family:'Noto Sans CJK SC','Microsoft YaHei UI';}"
-          "QLabel{color:#dcdce0;font-size:13px;background:transparent;}"
-          "QLabel#titleLbl{color:#ffffff;font-size:15px;font-weight:700;}"
-          "QPushButton{background:#2a2a30;color:#f4f4f5;border:1px solid #4d4d55;padding:7px 16px;font-size:13px;}"
-          "QPushButton:hover{background:#383842;}"
-          "QPushButton#primaryBtn{background:#ee2631;border:none;font-weight:600;}"
-          "QPushButton#primaryBtn:hover{background:#ff3b45;}"));
+      legacyLibusbBlockingDevices_.append(QStringLiteral("%1 — %2")
+          .arg(etcap::cameraDriverDeviceDisplayName(device), device.serviceName));
+      nativeRecoveryCandidates_.push_back(std::move(device));
+    }
+    const QString signature = nativeRecoveryCandidateIds().join(QLatin1Char('|'));
+    if (signature.isEmpty()) {
+      legacyDriverPromptShown_ = false;
+    } else if (signature != lastLoggedLegacyDriverSignature_) {
+      qCWarning(kAppLog).noquote()
+          << QStringLiteral("Legacy USB bindings eligible for native recovery: %1")
+                 .arg(legacyLibusbBlockingDevices_.join(QStringLiteral(", ")));
+    }
+    lastLoggedLegacyDriverSignature_ = signature;
+    maybePromptLegacyDriverRestore();
+  }
 
-      auto *layout = new QVBoxLayout(&dialog);
-      layout->setContentsMargins(22, 20, 22, 20);
-      layout->setSpacing(12);
+  void pollNativeDriverRecovery() {
+    if (!nativeRecoveryFuture_.valid() ||
+        nativeRecoveryFuture_.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+      return;
+    }
+    etcap::NativeCameraRecoveryResult result;
+    try {
+      result = nativeRecoveryFuture_.get();
+    } catch (...) {
+      result.error = QStringLiteral("驱动恢复工具没有返回有效结果。");
+    }
+    streamsPausedForDriverInstall_ = false;
+    nativeRecoveryFrameFloor_ = etcap::nowSteadySeconds();
+    nativeRecoveryNextFrameCheck_ = nativeRecoveryFrameFloor_;
 
-      auto *titleLbl = new QLabel(
-          QStringLiteral("检测到 %1 路眼镜相机被旧版驱动占用").arg(count), &dialog);
-      titleLbl->setObjectName(QStringLiteral("titleLbl"));
-      layout->addWidget(titleLbl);
-
-      auto *bodyLbl = new QLabel(
-          QStringLiteral("受影响设备：%1\n\n"
-                         "旧版 libuvc 眼动软件安装的 libusbK / WinUSB 驱动会导致新版软件无法识别相机。"
-                         "点击下方「一键恢复原生驱动」并在系统管理员提示中点击“是”，"
-                         "完成后拔插眼镜 USB 即可自动连接。")
-              .arg(deviceList),
-          &dialog);
-      bodyLbl->setWordWrap(true);
-      layout->addWidget(bodyLbl);
-
-      auto *btnRow = new QHBoxLayout();
-      auto *laterBtn = new QPushButton(QStringLiteral("稍后处理"), &dialog);
-      auto *restoreBtn = new QPushButton(QStringLiteral("一键恢复原生驱动"), &dialog);
-      restoreBtn->setObjectName(QStringLiteral("primaryBtn"));
-      restoreBtn->setDefault(true);
-      btnRow->addStretch(1);
-      btnRow->addWidget(laterBtn);
-      btnRow->addWidget(restoreBtn);
-      layout->addLayout(btnRow);
-
-      bool shouldRestore = false;
-      connect(restoreBtn, &QPushButton::clicked, &dialog, [&] {
-        shouldRestore = true;
-        dialog.accept();
-      });
-      connect(laterBtn, &QPushButton::clicked, &dialog, &QDialog::reject);
-      dialog.exec();
-      if (shouldRestore) {
-        runOneClickRestoreUvcDriver();
+    using Outcome = etcap::NativeCameraRecoveryOutcome;
+    QStringList problems;
+    bool needsRestart = false;
+    for (std::size_t i = 0; i < result.outcomes.size(); ++i) {
+      QString status;
+      switch (result.outcomes[i]) {
+      case Outcome::Rebound: status = QStringLiteral("已重新绑定"); break;
+      case Outcome::AlreadyNative: status = QStringLiteral("已使用原生驱动"); break;
+      case Outcome::NeedsRestart:
+        status = QStringLiteral("需要重启 Windows");
+        needsRestart = true;
+        break;
+      case Outcome::NoCompatibleDriver: status = QStringLiteral("没有兼容的 Windows 原生驱动"); break;
+      case Outcome::DeviceChanged: status = QStringLiteral("设备已拔出或发生变化"); break;
+      case Outcome::Failed: status = QStringLiteral("设备重新绑定失败"); break;
+      case Outcome::NotAttempted: status = QStringLiteral("未处理的设备"); break;
       }
-    });
+      if (result.outcomes[i] != Outcome::Rebound && result.outcomes[i] != Outcome::AlreadyNative &&
+          !problems.contains(status)) {
+        problems.append(status);
+      }
+      qCInfo(kAppLog).noquote()
+          << QStringLiteral("Native camera recovery [%1]: %2")
+                 .arg(nativeRecoveryTargets_.value(static_cast<qsizetype>(i)), status);
+    }
+
+    if (result.canceled) {
+      setNativeRecoveryNotice(QStringLiteral("已取消 Windows 管理员授权，未修改相机驱动。"));
+    } else if (!result.error.isEmpty()) {
+      setNativeRecoveryNotice(result.error);
+    } else if (result.outcomes.size() != static_cast<std::size_t>(nativeRecoveryTargets_.size())) {
+      setNativeRecoveryNotice(QStringLiteral("未能确认所有设备的驱动恢复结果。"));
+    } else if (!problems.isEmpty()) {
+      setNativeRecoveryNotice(needsRestart
+          ? QStringLiteral("未确认恢复：%1。重启后软件会重新检测相机。").arg(problems.join(QStringLiteral("；")))
+          : QStringLiteral("未确认恢复：%1。").arg(problems.join(QStringLiteral("；"))));
+    } else {
+      nativeRecoveryVerification_.start();
+    }
+    if (!nativeRecoveryVerification_.isValid()) {
+      nativeRecoveryTargets_.clear();
+    }
+    // The regular idle scan continues retrying if PnP takes time to expose the streams.
+    beginBackgroundDeviceRefresh(false);
+  }
+
+  void pollNativeRecoveryFrameVerification() {
+    if (!nativeRecoveryVerification_.isValid()) {
+      return;
+    }
+    const double now = etcap::nowSteadySeconds();
+    if (now < nativeRecoveryNextFrameCheck_) {
+      return;
+    }
+    nativeRecoveryNextFrameCheck_ = now + 0.25;
+
+    const auto fresh = [this, now](const Snapshot &frame) {
+      return etcap::freshNativeRecoveryFrame(frame, nativeRecoveryFrameFloor_, now);
+    };
+    bool allTargetsDelivering = false;
+    if (capturePipelineStarted_ && fresh(sceneSnapshot_) && fresh(eyeSnapshot_) &&
+        (!binocularMode_ || fresh(rightEyeSnapshot_))) {
+      std::vector<QStringList> owners = {
+          usbInstanceOwnersForCapturePath(sceneSnapshot_.directShowDevicePath),
+          usbInstanceOwnersForCapturePath(eyeSnapshot_.directShowDevicePath)};
+      if (binocularMode_) {
+        owners.push_back(usbInstanceOwnersForCapturePath(rightEyeSnapshot_.directShowDevicePath));
+      }
+      allTargetsDelivering = etcap::nativeRecoveryFramesCoverTargets(nativeRecoveryTargets_, owners);
+    }
+    if (!allTargetsDelivering && nativeRecoveryVerification_.elapsed() < kNativeRecoveryFrameTimeoutMs) {
+      return;
+    }
+    nativeRecoveryVerification_.invalidate();
+    nativeRecoveryTargets_.clear();
+    setNativeRecoveryNotice(allTargetsDelivering
+        ? QStringLiteral("驱动已恢复，软件已收到各路相机的新画面。")
+        : QStringLiteral("还未收到各路相机画面。请重新插拔眼镜 USB，软件会继续检测。"));
   }
 
   void clearTransientNotification() {
@@ -3212,7 +3456,7 @@ private:
   }
 
   void beginBackgroundDeviceRefresh(bool manualRefresh) {
-    if (!active_ || demoMode_ || cameraConfigurationLocked() ||
+    if (!active_ || demoMode_ || deviceDiscoveryPaused() ||
         deviceRefreshFuture_.valid() || driverScanFuture_.valid()) {
       return;
     }
@@ -3231,8 +3475,7 @@ private:
     const std::uint64_t generation = ++deviceRefreshGeneration_;
     deviceRefreshFutureGeneration_ = generation;
     deviceRefreshWasManual_ = manualRefresh;
-    const bool useNativeDirectShow =
-        etcap::preferNativeDirectShowCapture() && !driverDevicesInjectedForTest_;
+    const bool useNativeDirectShow = usesNativeDirectShow();
     if (manualRefresh) {
       actionFeedback_ = QStringLiteral("正在重新检测设备…");
     }
@@ -3240,24 +3483,17 @@ private:
       CameraDeviceRefreshResult result;
       try {
         if (useNativeDirectShow) {
+          result.nativeDirectShow = true;
           result.driverScanComplete = true;
-          result.libuvcAccessBlocked = false;
           result.cameraDevices = etcap::enumerateCameraDevices();
-          // If DirectShow found no known glasses cameras, probe SetupAPI once to detect
-          // whether legacy libusbK/WinUSB drivers from older libuvc installs are hiding them.
-          const bool hasAnyKnownGlasses = std::any_of(
-              result.cameraDevices.begin(), result.cameraDevices.end(),
-              [](const etcap::CameraDeviceInfo &dev) {
-                return etcap::isKnownGlassesDevice(
-                    static_cast<std::uint16_t>(dev.vid),
-                    static_cast<std::uint16_t>(dev.pid));
-              });
-          if (!hasAnyKnownGlasses) {
-            etcap::CameraDriverEnumerationResult driverResult =
-                etcap::enumerateSupportedCameraDriverDevices();
-            if (driverResult.complete) {
-              result.driverDevices = std::move(driverResult.devices);
-            }
+          // A visible scene camera does not rule out a blocked eye camera (or vice versa).
+          auto driverResult = etcap::enumerateNativeCameraRecoveryDevices();
+          if (driverResult.complete) {
+            result.driverDevices = std::move(driverResult.devices);
+          } else {
+            result.nativeProbeError = driverResult.error.isEmpty()
+                                          ? QStringLiteral("PnP scan incomplete")
+                                          : std::move(driverResult.error);
           }
           return result;
         }
@@ -3387,7 +3623,7 @@ private:
       return;
     }
     // Recording/calibration may have started while enumeration was in flight.
-    if (cameraConfigurationLocked()) {
+    if (deviceDiscoveryPaused()) {
       return;
     }
     if (!result.driverScanComplete || !result.error.isEmpty()) {
@@ -3403,7 +3639,16 @@ private:
     }
 
     setCameraDevicesFromDiscovery(std::move(result.cameraDevices));
-    setDriverDevices(std::move(result.driverDevices), false);
+    if (result.nativeDirectShow) {
+      setDriverDevices({}, false);
+      setNativeRecoveryCandidates(std::move(result.driverDevices));
+      if (!result.nativeProbeError.isEmpty()) {
+        qCWarning(kAppLog).noquote() << "Native driver probe:" << result.nativeProbeError;
+      }
+    } else {
+      setNativeRecoveryCandidates({});
+      setDriverDevices(std::move(result.driverDevices), false);
+    }
     if (result.libuvcAccessBlocked) {
       qCWarning(kAppLog).noquote()
           << QStringLiteral("Capture blocked by driver mismatch (libuvcAccessBlocked=1)");
@@ -3479,33 +3724,6 @@ private:
     }
     if (kit == etcap::HardwareKit::Unknown ||
         (cameraDevices_.empty() && !cameraDevicesInjectedForTest_)) {
-      QStringList legacyBlocked;
-      for (const auto &drv : result.driverDevices) {
-        if (!drv.blocksNativeDirectShow) {
-          continue;
-        }
-        const QString svc = drv.serviceName.isEmpty()
-                                ? (drv.className.isEmpty() ? QStringLiteral("libusbK/WinUSB")
-                                                           : drv.className)
-                                : drv.serviceName;
-        legacyBlocked.push_back(
-            QStringLiteral("%1:%2 (%3)")
-                .arg(drv.vid, 4, 16, QLatin1Char('0'))
-                .arg(drv.pid, 4, 16, QLatin1Char('0'))
-                .toUpper()
-                .arg(svc));
-      }
-      legacyLibusbBlockingDevices_ = legacyBlocked;
-      const QString legacySig = legacyBlocked.join(QLatin1Char('|'));
-      if (!legacyBlocked.isEmpty() && legacySig != lastLoggedLegacyDriverSignature_) {
-        lastLoggedLegacyDriverSignature_ = legacySig;
-        qCWarning(kAppLog).noquote()
-            << QStringLiteral("Legacy WinUSB/libusbK driver blocking DirectShow on %1 glasses device(s): %2")
-                   .arg(legacyBlocked.size())
-                   .arg(legacyBlocked.join(QStringLiteral(", ")));
-      } else if (legacyBlocked.isEmpty()) {
-        lastLoggedLegacyDriverSignature_.clear();
-      }
       if (capturePipelineStarted_) {
         qCWarning(kAppLog).noquote()
             << QStringLiteral("Stopping capture pipeline: kit became Unknown or 0 devices");
@@ -3516,12 +3734,9 @@ private:
         deactivateMappingForNewWearer();
         observeEyeChannelHardwareConnection();
       }
-      if (!legacyBlocked.isEmpty()) {
+      if (!legacyLibusbBlockingDevices_.isEmpty()) {
         discoveryFeedback_ =
-            QStringLiteral("检测到 %1 路眼镜相机被旧版 WinUSB/libusbK 驱动占用（%2），请点击「一键恢复驱动」后重新插拔")
-                .arg(legacyBlocked.size())
-                .arg(legacyBlocked.join(QStringLiteral("、")));
-        maybePromptLegacyDriverRestore();
+            QStringLiteral("检测到旧版驱动占用眼镜相机，可在软件内恢复 Windows 原生驱动。");
       } else if (!cameraDevices_.empty()) {
         bool hasLiteScene = false;
         int liteEyeCount = 0;
@@ -3556,8 +3771,6 @@ private:
     driverInstallAwaitingRefresh_ = false;
     streamsPausedForDriverInstall_ = false;
     captureBlockedByDriverMismatch_ = false;
-    legacyLibusbBlockingDevices_.clear();
-    lastLoggedLegacyDriverSignature_.clear();
     if (kit != activeHardwareKit_) {
       stopNearEyeProcessor();
       stopAllCameraStreams();
@@ -3579,12 +3792,12 @@ private:
   }
 
   void beginBackgroundDriverScan(bool guideAfterScan) {
-    if (etcap::preferNativeDirectShowCapture() && !driverDevicesInjectedForTest_) {
+    if (usesNativeDirectShow()) {
       return;
     }
     driverGuidanceAfterBackgroundScan_ =
         driverGuidanceAfterBackgroundScan_ || guideAfterScan;
-    if (!active_ || demoMode_ || driverScanFuture_.valid() ||
+    if (!active_ || demoMode_ || deviceDiscoveryPaused() || driverScanFuture_.valid() ||
         deviceRefreshFuture_.valid()) {
       return;
     }
@@ -3685,12 +3898,13 @@ private:
 
   [[nodiscard]] bool cameraDriverInstallAvailable() const {
     const etcap::CameraDriverDeviceInfo *device = selectedDriverDevice();
-    return !driverInstallAwaitingRefresh_ && device != nullptr && !device->libusbKActive &&
+    return !usesNativeDirectShow() && !driverInstallAwaitingRefresh_ &&
+           device != nullptr && !device->libusbKActive &&
            selectedDriverDeviceMatchesPackage();
   }
 
   [[nodiscard]] const etcap::CameraDriverDeviceInfo *cameraDriverDeviceNeedingGuidance() const {
-    if (cameraConfigurationLocked() || driverInstallAwaitingRefresh_) {
+    if (usesNativeDirectShow() || cameraConfigurationLocked() || driverInstallAwaitingRefresh_) {
       return nullptr;
     }
     const auto device = std::find_if(
@@ -4113,10 +4327,13 @@ private:
   }
 
   [[nodiscard]] bool cameraConfigurationLocked() const {
-    return recording_ || calibrationRunning();
+    return deviceDiscoveryPaused() || nativeRecoveryVerification_.isValid();
   }
 
   void setBinocularMode(bool enabled) {
+    if (nativeRecoveryBusy()) {
+      return;
+    }
     // Before any kit pipeline starts (and when not pinned to Pro V1 or running in demo mode),
     // allow toggling the preferred binocular mode so a single-eye 3-USB Lite kit can connect.
     const bool waitingForAutoDetectKit =
@@ -4530,6 +4747,7 @@ private:
 
   void refresh() {
     pollPackaging(false);
+    pollNativeDriverRecovery();
     pollBackgroundDeviceRefresh();
     pollBackgroundDriverScan();
     pollNearEyeProcessorStartup();
@@ -4544,7 +4762,15 @@ private:
       eyeSnapshot_ = eye_.snapshot();
       rightEyeSnapshot_ = rightEye_.snapshot();
       sceneSnapshot_ = scene_.snapshot();
+      if (nativeRecoveryFrameFloor_ > 0.0) {
+        for (Snapshot *snapshot : {&eyeSnapshot_, &rightEyeSnapshot_, &sceneSnapshot_}) {
+          if (snapshot->hasFrame && snapshot->steadySeconds <= nativeRecoveryFrameFloor_) {
+            *snapshot = Snapshot{};
+          }
+        }
+      }
     }
+    pollNativeRecoveryFrameVerification();
     refreshNearEyeResult();
     refreshEyeChannelAutoAssignment();
     refreshPreview();
@@ -4595,7 +4821,7 @@ private:
 
   [[nodiscard]] QString missingCameraBannerText() const {
     if (legacyDriverRestoreNeeded()) {
-      return QStringLiteral("检测到旧版 WinUSB/libusbK 驱动占用眼镜相机，请点击右侧按钮一键恢复原生驱动");
+      return QStringLiteral("检测到旧版驱动占用眼镜相机，可一键恢复原生驱动");
     }
     return etcap::missingCameraBannerTextWithErrors(
         eyeSnapshot_.hasFrame, rightEyeSnapshot_.hasFrame,
@@ -4631,7 +4857,7 @@ private:
   }
 
   [[nodiscard]] bool camerasReadyForOperation() const {
-    return eyeSnapshot_.hasFrame && sceneSnapshot_.hasFrame &&
+    return !nativeRecoveryBusy() && eyeSnapshot_.hasFrame && sceneSnapshot_.hasFrame &&
            (!binocularMode_ || rightEyeSnapshot_.hasFrame) &&
            nearEyeProcessorsReadyForOperation();
   }
@@ -6090,6 +6316,7 @@ private:
       failCalibration(QStringLiteral("无法保存校准结果，请检查保存位置后重试"));
       return;
     }
+    QImage completionImage;
     {
       etcap::ActiveMappingSnapshotContext snapshotContext;
       etcap::CalibrationMappingReportContext reportContext;
@@ -6119,6 +6346,11 @@ private:
           mappingSaved && etcap::writeCalibrationMappingReport(
                               output, activeCalibrationModel_, calibrationSamples_,
                               calibrationComparison_, reportContext, &reportError);
+      if (reportSaved) {
+        // The worker can remove the on-disk PNG after embedding it in the XDC.
+        completionImage.load(QString::fromStdWString(
+            (output / etcap::kCalibrationMappingReportFileName).wstring()), "PNG");
+      }
       if (reportSaved && !demoMode_ && !calibrationStartAllowedForTest_ &&
           !lastCalibrationQualityStats_.empty()) {
         PackagingJob job;
@@ -6137,6 +6369,9 @@ private:
     }
     calibrationRunState_ = CalibrationRunState::Completed;
     calibrationStatusText_.clear();
+    if (active_ && !completionImage.isNull()) {
+      etcap::createCalibrationCompletionDialog(this, completionImage)->show();
+    }
   }
 
   void refreshCalibration() {
@@ -6272,6 +6507,15 @@ private:
     const bool sceneLive = sceneSnapshot_.hasFrame;
     const QString missingCameraBanner =
         demoMode_ ? QString() : missingCameraBannerText();
+    if (nativeRecoveryBusy()) {
+      banner_ = nativeRecoveryFuture_.valid()
+                    ? QStringLiteral("正在恢复相机驱动，请完成管理员授权并保持 USB 连接")
+                    : QStringLiteral("正在重新检测相机，等待各路新画面");
+      stage_.clear();
+      cameraState_ = QStringLiteral("相机驱动恢复");
+      actionFeedback_ = banner_;
+      return;
+    }
     if (recording_) {
       banner_ = missingCameraBanner;
       stage_ = QStringLiteral("正在录制眼动数据");
@@ -6286,6 +6530,13 @@ private:
                             : dropped > 0
                                   ? QStringLiteral("正在录制，已丢失 %1 帧").arg(dropped)
                                   : QStringLiteral("正在录制，点击录制按钮停止");
+      return;
+    }
+    if (!calibrationRunning() && nativeRecoveryNoticeActive()) {
+      banner_ = missingCameraBanner;
+      stage_.clear();
+      cameraState_ = QStringLiteral("相机驱动恢复");
+      actionFeedback_ = nativeRecoveryNotice_;
       return;
     }
     if (calibrationRunState_ != CalibrationRunState::Idle) {
@@ -7412,6 +7663,10 @@ private:
     if (demoMode_) {
       return true;
     }
+    if (nativeRecoveryBusy()) {
+      showTransientNotification(QStringLiteral("请等相机驱动恢复和重新检测完成后再操作。"));
+      return false;
+    }
     if (!camerasReadyForOperation()) {
       const QString missingCameraText = missingCameraBannerText();
       const QString readinessText = missingCameraText.isEmpty()
@@ -8210,6 +8465,10 @@ private:
   }
 
   [[nodiscard]] bool startRecording() {
+    if (nativeRecoveryBusy()) {
+      actionFeedback_ = QStringLiteral("请等相机驱动恢复和重新检测完成后再录制");
+      return false;
+    }
     cancelRecordingWearerConfirmation();
     if (recordingStartFailureForTest_) {
       recordingStartFailureForTest_ = false;
@@ -8339,12 +8598,13 @@ private:
     return true;
   }
 
-  void stopRecording() {
+  void stopRecording(bool showCompletion = true) {
     cancelRecordingWearerConfirmation();
     if (!recording_) {
       return;
     }
     if (!demoMode_) {
+      const qint64 durationMs = recordingElapsed_.isValid() ? recordingElapsed_.elapsed() : 0;
       const bool rawOnly = recordingRawOnly_;
       recordingRawOnly_ = false;
       scene_.finishRecordingInput();
@@ -8387,6 +8647,17 @@ private:
       const RecordingStats sceneStats = scene_.recordingStats();
       const RecordingStats eyeStats = eye_.recordingStats();
       const RecordingStats rightEyeStats = rightEye_.recordingStats();
+      etcap::RecordingCompletionSummary summary;
+      summary.durationMs = durationMs;
+      summary.channels = {
+          {QStringLiteral("前视相机"), sceneStats.writtenFrames},
+          {binocularMode_ ? QStringLiteral("左近眼相机")
+               : activeHardwareKit_ == etcap::HardwareKit::ProV1 ? QStringLiteral("右近眼相机")
+                                                                  : QStringLiteral("近眼相机"),
+           eyeStats.writtenFrames}};
+      if (binocularMode_) {
+        summary.channels.push_back({QStringLiteral("右近眼相机"), rightEyeStats.writtenFrames});
+      }
       if (!analysisClosed) {
         analysisWriterError_ = closeError;
         analysisWriterFailed_ = true;
@@ -8428,6 +8699,9 @@ private:
           packagingFeedback_ = formatSessionQualitySummary(qualityStats, usability, calSummary, true);
           packagingFeedbackElapsed_.restart();
           actionFeedback_ = packagingFeedback_;
+          if (showCompletion) {
+            presentRecordingCompletion(std::move(summary), recordingPath_, true);
+          }
           if (autoOpenQualityReport_) {
             const QString htmlPath = QDir(recordingPath_).filePath(QStringLiteral("quality_report.html"));
             if (QFileInfo::exists(htmlPath)) {
@@ -8439,14 +8713,14 @@ private:
         }
         return;
       }
-      if (sessionComplete) {
+      if (sessionComplete && !sessionDir.empty()) {
         PackagingJob job;
         job.sessionDir = sessionDir;
         job.qualityStats = qualityStats;
         job.kitLabel = kitLabel;
         job.backendLabel = backendLabel;
         job.calSummary = calSummary;
-        job.isCalibration = false;
+        job.summary = std::move(summary);
         enqueuePackagingJob(std::move(job));
         actionFeedback_ = QStringLiteral("已转入后台打包 .xdc（可立即开始下一次录制）");
       } else {
@@ -8478,6 +8752,7 @@ private:
     std::string kitLabel;
     std::string backendLabel;
     etcap::CalibrationSummaryStats calSummary;
+    etcap::RecordingCompletionSummary summary;
     bool isCalibration = false;
   };
 
@@ -8486,6 +8761,7 @@ private:
     std::vector<etcap::ChannelQualityStats> qualityStats;
     etcap::SessionUsabilityStats usability;
     etcap::CalibrationSummaryStats calSummary;
+    etcap::RecordingCompletionSummary summary;
     bool isCalibration = false;
   };
 
@@ -8537,6 +8813,7 @@ private:
       PackagingCompletion completed;
       completed.qualityStats = job.qualityStats;
       completed.calSummary = job.calSummary;
+      completed.summary = std::move(job.summary);
       completed.isCalibration = job.isCalibration;
       try {
         // Generate data.csv and final quality reports BEFORE packaging so every
@@ -8585,6 +8862,21 @@ private:
     pollPackaging(false);
   }
 
+  void presentRecordingCompletion(etcap::RecordingCompletionSummary summary,
+                                  const QString &path, bool isRawDirectory) {
+    if (!active_ || demoMode_ || path.isEmpty()) {
+      return;
+    }
+    const QFileInfo info(path);
+    if (isRawDirectory ? !info.isDir() : !info.isFile()) {
+      return;
+    }
+    summary.savedPath = QDir::toNativeSeparators(info.absoluteFilePath());
+    summary.folderPath = QDir::toNativeSeparators(isRawDirectory ? info.absoluteFilePath()
+                                                                 : info.absolutePath());
+    etcap::createRecordingCompletionDialog(this, summary)->show();
+  }
+
   void pollPackaging(bool waitForCompletion) {
     if (waitForCompletion) {
       std::unique_lock<std::mutex> lock(packagingMutex_);
@@ -8597,9 +8889,8 @@ private:
       std::lock_guard<std::mutex> lock(packagingMutex_);
       finished.swap(packagingCompleted_);
     }
-    for (const PackagingCompletion &item : finished) {
+    for (PackagingCompletion &item : finished) {
       if (item.result.ok) {
-        recordingPath_ = QString::fromStdWString(item.result.outputDirectory.wstring());
         if (!item.result.warning.isEmpty()) {
           qWarning("Recording saved with cleanup warning: %s",
                    qPrintable(item.result.warning));
@@ -8608,6 +8899,9 @@ private:
             item.qualityStats, item.usability, item.calSummary, false);
         if (item.isCalibration) {
           packagingFeedback_.replace(QStringLiteral("录像已保存"), QStringLiteral("校准原片已保存"));
+        } else {
+          presentRecordingCompletion(std::move(item.summary),
+                                     QString::fromStdWString(item.result.xdcPath.wstring()), false);
         }
       } else {
         const QString retained = QString::fromStdWString(item.result.retainedSessionPath.wstring());
@@ -8921,6 +9215,15 @@ private:
   QString discoveryFeedback_;
   QString lastLoggedDiscoverySignature_;
   QStringList legacyLibusbBlockingDevices_;
+  std::vector<etcap::CameraDriverDeviceInfo> nativeRecoveryCandidates_;
+  std::future<etcap::NativeCameraRecoveryResult> nativeRecoveryFuture_;
+  QStringList nativeRecoveryTargets_;
+  QElapsedTimer nativeRecoveryVerification_;
+  QElapsedTimer nativeRecoveryNoticeClock_;
+  QString nativeRecoveryNotice_;
+  double nativeRecoveryFrameFloor_ = 0.0;
+  double nativeRecoveryNextFrameCheck_ = 0.0;
+  bool nativeRecoveryConfirming_ = false;
   QString lastLoggedLegacyDriverSignature_;
   bool legacyDriverPromptShown_ = false;
   QString applicationLicenseWarningText_;
@@ -9490,6 +9793,18 @@ void ExperienceWindow::openDeviceForTest() {
 void ExperienceWindow::setDriverDevicesForTest(
     std::vector<etcap::CameraDriverDeviceInfo> devices) {
   acquisitionPage_->setDriverDevicesForTest(std::move(devices));
+}
+
+void ExperienceWindow::completeNativeDeviceScanForTest(
+    std::vector<etcap::CameraDriverDeviceInfo> devices,
+    std::vector<etcap::CameraDeviceInfo> visibleCameras) {
+  acquisitionPage_->completeNativeDeviceScanForTest(std::move(devices), std::move(visibleCameras));
+}
+
+QString ExperienceWindow::completeRecordingPackageForTest(const QString &activePath,
+                                                         const QString &finishedPath,
+                                                         bool saved) {
+  return acquisitionPage_->completeRecordingPackageForTest(activePath, finishedPath, saved);
 }
 
 void ExperienceWindow::selectDriverDeviceForTest(const QString &key) {
