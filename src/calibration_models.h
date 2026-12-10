@@ -166,10 +166,17 @@ struct ActiveMappingSnapshotContext {
 [[nodiscard]] bool scenePixelToUnitRay(const QPointF &point,
                                        const SceneCameraIntrinsics &intrinsics,
                                        cv::Vec3d *ray);
+inline constexpr int kMinimumRealWorldCalibrationPoints = 6;
+
 [[nodiscard]] bool hasCompleteCalibrationSampleSet(
     const std::vector<NinePointSample> &samples, QString *error = nullptr);
+[[nodiscard]] bool hasVariablePointCalibrationSampleSet(
+    const std::vector<NinePointSample> &samples,
+    int minimumPointCount = kMinimumRealWorldCalibrationPoints,
+    int *resolvedPointCount = nullptr, QString *error = nullptr);
 [[nodiscard]] ModelComparison fitAndSelectCalibrationModels(const std::vector<NinePointSample> &samples,
-                                                             const SceneCameraIntrinsics &intrinsics);
+                                                             const SceneCameraIntrinsics &intrinsics,
+                                                             bool variablePointCount = false);
 [[nodiscard]] bool makeCyclopeanObservation(
     const BinocularRigExtrinsics &rig,
     const BinocularEyeObservation &eye0Right,
@@ -179,7 +186,8 @@ struct ActiveMappingSnapshotContext {
     const std::vector<NinePointSample> &targetSamples,
     const std::vector<BinocularCalibrationSample> &binocularSamples,
     const SceneCameraIntrinsics &intrinsics,
-    const BinocularRigExtrinsics &rig);
+    const BinocularRigExtrinsics &rig,
+    bool variablePointCount = false);
 [[nodiscard]] CyclopeanQuadraticLivePrediction predictCyclopeanQuadraticLive(
     const CyclopeanQuadraticModel &model,
     const BinocularEyeObservation &eye0Right,

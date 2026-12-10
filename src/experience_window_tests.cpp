@@ -1266,13 +1266,11 @@ int main(int argc, char **argv) {
            .toBool()) {
     return 270;
   }
-  if (calibrationStartButton->text() != QStringLiteral("开始")) {
+  if (calibrationDialog->windowTitle() != QStringLiteral("校准模式选择") ||
+      calibrationStartButton->text() != QStringLiteral("开始屏幕校准")) {
     return 269;
   }
-  if (calibrationDialog->size() != QSize(608, 370) ||
-      std::abs(static_cast<double>(calibrationDialog->width()) /
-                   calibrationDialog->height() -
-               1152.0 / 700.0) > 0.01 ||
+  if (calibrationDialog->size() != QSize(624, 434) ||
       !calibrationDialog->styleSheet().contains(
           QStringLiteral("border-radius: 0px"))) {
     return 245;

@@ -201,6 +201,96 @@ inline const CameraDeviceInfo *selectBestProV1SceneDevice(
   return nullptr;
 }
 
+inline bool isAlternateLiteSceneCamera(const CameraDeviceInfo &device) {
+  return device.vid == kProV1SceneCameraVid && device.pid == kProV1SceneCameraPid;
+}
+
+inline bool isAnyLiteSceneCamera(const CameraDeviceInfo &device) {
+  return (device.vid == kLiteSceneCameraVid && device.pid == kLiteSceneCameraPid) ||
+         isAlternateLiteSceneCamera(device);
+}
+
+inline bool isLiteEyeCamera(const CameraDeviceInfo &device) {
+  if (device.vid == kLiteEyeCameraVid && device.pid == kLiteEyeCameraPid) {
+    return true;
+  }
+  // Capability fallback for alternate-batch Lite eye modules:
+  // external non-webcam, non-Pro camera advertising both 640x480@~30 and 320x240@>=100 MJPG
+  // without 1920x1080 MJPG.
+  if (!isBuiltInOrVirtualCamera(device) && !isProV1EyeCamera(device) &&
+      !isKnownOtherGlassesEyeCamera(device) && !isAnyLiteSceneCamera(device) &&
+      !(device.vid == kProSceneCameraVid && device.pid == kProSceneCameraPid) &&
+      deviceHasMjpgMode(device, 640, 480, 25, 35) &&
+      deviceHasMjpgMode(device, 320, 240, 100, 240) &&
+      !deviceHasMjpgMode(device, 1920, 1080)) {
+    return true;
+  }
+  return false;
+}
+
+// 3-tier 3-USB Lite Scene camera matching (mirrors Pro V1 3-tier fallback):
+//   Tier 1: Exact Lite scene VID/PID (10BB:2B08).
+//   Tier 2: Alternate batch glasses scene module (0EDC:2B10).
+//   Tier 3: External non-eye, non-built-in, non-Pro-V2 UVC camera with 1920x1080 MJPG
+//           (prefer ~30fps), else >= 1280x720 MJPG, when at least one Lite eye is attached.
+inline const CameraDeviceInfo *selectBestLiteSceneDevice(
+    const std::vector<CameraDeviceInfo> &devices,
+    const std::vector<std::pair<int, int>> &excludedDevices = {}) {
+  const auto isExcluded = [&excludedDevices](const CameraDeviceInfo &device) {
+    return std::find(excludedDevices.begin(), excludedDevices.end(),
+                     std::pair<int, int>{device.bus, device.address}) != excludedDevices.end();
+  };
+  for (const CameraDeviceInfo &device : devices) {
+    if (device.vid == kLiteSceneCameraVid && device.pid == kLiteSceneCameraPid &&
+        !isExcluded(device)) {
+      return &device;
+    }
+  }
+  for (const CameraDeviceInfo &device : devices) {
+    if (isAlternateLiteSceneCamera(device) && !isExcluded(device)) {
+      return &device;
+    }
+  }
+  const bool hasLiteEye = std::any_of(devices.begin(), devices.end(),
+                                      [](const CameraDeviceInfo &d) { return isLiteEyeCamera(d); });
+  if (!hasLiteEye) {
+    return nullptr;
+  }
+  const CameraDeviceInfo *best1080 = nullptr;
+  int best1080FpsDelta = std::numeric_limits<int>::max();
+  for (const CameraDeviceInfo &device : devices) {
+    if (isExcluded(device) || isLiteEyeCamera(device) || isProV1EyeCamera(device) ||
+        isKnownOtherGlassesEyeCamera(device) || isBuiltInOrVirtualCamera(device) ||
+        (device.vid == kProSceneCameraVid && device.pid == kProSceneCameraPid)) {
+      continue;
+    }
+    for (const CameraStreamProfile &p : device.mjpgProfiles) {
+      if (p.width == 1920 && p.height == 1080) {
+        const int fps = p.descriptorFps > 0 ? p.descriptorFps : p.actualFps;
+        const int delta = std::abs(fps - 30);
+        if (best1080 == nullptr || delta < best1080FpsDelta) {
+          best1080 = &device;
+          best1080FpsDelta = delta;
+        }
+      }
+    }
+  }
+  if (best1080 != nullptr) {
+    return best1080;
+  }
+  for (const CameraDeviceInfo &device : devices) {
+    if (isExcluded(device) || isLiteEyeCamera(device) || isProV1EyeCamera(device) ||
+        isKnownOtherGlassesEyeCamera(device) || isBuiltInOrVirtualCamera(device) ||
+        (device.vid == kProSceneCameraVid && device.pid == kProSceneCameraPid)) {
+      continue;
+    }
+    if (deviceHasAnyHdMjpgMode(device)) {
+      return &device;
+    }
+  }
+  return nullptr;
+}
+
 // Auto-select connected hardware kit supporting Pro V1 and 3-USB Lite:
 //   Priority: Pro V1 unless it would borrow the front camera of a complete Lite kit.
 //   Sticky: an already connected valid kit is never preempted by plugging another kit in.
@@ -211,13 +301,10 @@ inline HardwareKit autoSelectHardwareKit(const std::vector<CameraDeviceInfo> &de
                              : nullptr;
   const bool proV1Ready = proScene != nullptr;
 
-  bool liteScene = false;
   int liteEyes = 0;
   std::vector<std::string> seenLiteEyePaths;
   for (const CameraDeviceInfo &device : devices) {
-    if (device.vid == kLiteSceneCameraVid && device.pid == kLiteSceneCameraPid) {
-      liteScene = true;
-    } else if (device.vid == kLiteEyeCameraVid && device.pid == kLiteEyeCameraPid) {
+    if (isLiteEyeCamera(device)) {
       if (!device.dshowDevicePath.empty()) {
         const std::string canon = canonicalDirectShowDevicePath(device.dshowDevicePath);
         if (std::find(seenLiteEyePaths.begin(), seenLiteEyePaths.end(), canon) !=
@@ -229,6 +316,7 @@ inline HardwareKit autoSelectHardwareKit(const std::vector<CameraDeviceInfo> &de
       ++liteEyes;
     }
   }
+  const bool liteScene = selectBestLiteSceneDevice(devices) != nullptr;
   const int requiredLiteEyes = binocular ? 2 : 1;
   const bool liteReady = liteScene && liteEyes >= requiredLiteEyes;
 
@@ -273,24 +361,37 @@ inline bool cameraDeviceMatchesSpec(const CameraDeviceInfo &device, const Camera
   if (!spec.dshowDevicePath.empty() && !device.dshowDevicePath.empty()) {
     return sameDirectShowDevicePath(device.dshowDevicePath, spec.dshowDevicePath);
   }
+  const bool sharedLiteOrProV1Scene =
+      spec.label == "Scene" &&
+      (spec.hardwareKit == HardwareKit::ThreeUsbLite ||
+       spec.hardwareKit == HardwareKit::ProV1) &&
+      (isAnyLiteSceneCamera(device) ||
+       (isSupportedSceneCamera(device) &&
+        !(device.vid == kProSceneCameraVid && device.pid == kProSceneCameraPid)));
+  const bool capabilityLiteEye =
+      (spec.label == "Left Eye" || spec.label == "Right Eye") &&
+      spec.hardwareKit == HardwareKit::ThreeUsbLite && isLiteEyeCamera(device);
   if (spec.hardwareKit != HardwareKit::Unknown &&
       device.hardwareKit != HardwareKit::Unknown &&
-      spec.hardwareKit != device.hardwareKit) {
+      spec.hardwareKit != device.hardwareKit &&
+      !sharedLiteOrProV1Scene && !capabilityLiteEye) {
     return false;
   }
   const bool sameKitScene = spec.label == "Scene" && isSupportedSceneCamera(device) &&
                             (spec.hardwareKit == HardwareKit::Unknown ||
                              device.hardwareKit == HardwareKit::Unknown ||
-                             device.hardwareKit == spec.hardwareKit);
+                             device.hardwareKit == spec.hardwareKit ||
+                             sharedLiteOrProV1Scene);
   const bool knownEyeByVidPid =
       (spec.label == "Left Eye" || spec.label == "Right Eye") &&
-      device.vid == spec.vid && device.pid == spec.pid &&
-      (device.vid == 0x0C45 || device.vid == 0x0BDE);
+      ((device.vid == spec.vid && device.pid == spec.pid &&
+        (device.vid == 0x0C45 || device.vid == 0x0BDE)) ||
+       capabilityLiteEye);
   const bool productMatches = spec.product.empty() || device.product == spec.product ||
                               sameKitScene || knownEyeByVidPid;
   const bool serialMatches = spec.serial.empty() || device.serial == spec.serial;
-  const bool vidMatches = device.vid == spec.vid || sameKitScene;
-  const bool pidMatches = device.pid == spec.pid || sameKitScene;
+  const bool vidMatches = device.vid == spec.vid || sameKitScene || capabilityLiteEye;
+  const bool pidMatches = device.pid == spec.pid || sameKitScene || capabilityLiteEye;
   const bool busMatches = spec.bus == 0 || device.bus == spec.bus;
   const bool addressMatches = spec.address == 0 || device.address == spec.address;
   const bool excluded = std::find(spec.excludedDevices.begin(), spec.excludedDevices.end(),
@@ -317,16 +418,9 @@ inline const CameraDeviceInfo *cameraDeviceForSpec(const std::vector<CameraDevic
   if (spec.label == "Scene" && spec.hardwareKit == HardwareKit::ThreeUsbLite &&
       spec.dshowDevicePath.empty() &&
       spec.bus == 0 && spec.address == 0 && spec.serial.empty()) {
-    for (const CameraDeviceInfo &device : devices) {
-      if (device.vid == kLiteSceneCameraVid && device.pid == kLiteSceneCameraPid) {
-        const bool excluded =
-            std::find(spec.excludedDevices.begin(), spec.excludedDevices.end(),
-                      std::pair<int, int>{device.bus, device.address}) !=
-            spec.excludedDevices.end();
-        if (!excluded) {
-          return &device;
-        }
-      }
+    if (const CameraDeviceInfo *bestLiteScene =
+            selectBestLiteSceneDevice(devices, spec.excludedDevices)) {
+      return bestLiteScene;
     }
   }
   std::vector<const CameraDeviceInfo *> matches;
@@ -336,10 +430,12 @@ inline const CameraDeviceInfo *cameraDeviceForSpec(const std::vector<CameraDevic
     }
   }
   std::sort(matches.begin(), matches.end(), [](const CameraDeviceInfo *first, const CameraDeviceInfo *second) {
-    return std::pair<int, int>{first->bus, first->address} <
-           std::pair<int, int>{second->bus, second->address};
+    return std::tuple<int, int, std::string>{first->bus, first->address,
+                                             canonicalDirectShowDevicePath(first->dshowDevicePath)} <
+           std::tuple<int, int, std::string>{second->bus, second->address,
+                                             canonicalDirectShowDevicePath(second->dshowDevicePath)};
   });
-  const int requestedIndex = std::max(0, spec.matchIndex);
+  const int requestedIndex = !spec.dshowDevicePath.empty() ? 0 : std::max(0, spec.matchIndex);
   return requestedIndex < static_cast<int>(matches.size())
              ? matches[static_cast<std::size_t>(requestedIndex)]
              : nullptr;

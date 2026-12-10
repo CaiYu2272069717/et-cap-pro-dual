@@ -172,6 +172,67 @@ struct Split {
   std::vector<const NinePointSample *> validation;
 };
 
+bool hasVariableRequiredSamplesPerPoint(const std::vector<NinePointSample> &samples,
+                                        int minimumPointCount,
+                                        int *resolvedPointCount,
+                                        QString *error) {
+  if (resolvedPointCount != nullptr) {
+    *resolvedPointCount = 0;
+  }
+  const int minPoints = std::max(1, minimumPointCount);
+  if (samples.empty() ||
+      (samples.size() % static_cast<std::size_t>(kCalibrationSamplesRequiredPerPoint)) != 0) {
+    if (error != nullptr) {
+      *error = QStringLiteral("每个校准点必须恰好包含 %1 个有效样本，当前总样本数为 %2。")
+                   .arg(kCalibrationSamplesRequiredPerPoint)
+                   .arg(samples.size());
+    }
+    return false;
+  }
+  const int pointCount =
+      static_cast<int>(samples.size() / static_cast<std::size_t>(kCalibrationSamplesRequiredPerPoint));
+  if (pointCount < minPoints) {
+    if (error != nullptr) {
+      *error = QStringLiteral("真实世界校准至少需要完成 %1 个校准点，当前仅完成 %2 个。")
+                   .arg(minPoints)
+                   .arg(pointCount);
+    }
+    return false;
+  }
+  std::vector<std::array<int, kCalibrationSamplesRequiredPerPoint + 1>> counts(
+      static_cast<std::size_t>(pointCount + 1));
+  for (const NinePointSample &sample : samples) {
+    if (sample.pointIndex < 1 || sample.pointIndex > pointCount ||
+        sample.sampleIndex < 1 || sample.sampleIndex > kCalibrationSamplesRequiredPerPoint) {
+      if (error != nullptr) {
+        *error = QStringLiteral("校准样本必须连续覆盖 1 到 %1 号点且每点编号为 1 到 %2。")
+                     .arg(pointCount)
+                     .arg(kCalibrationSamplesRequiredPerPoint);
+      }
+      return false;
+    }
+    ++counts[static_cast<std::size_t>(sample.pointIndex)]
+            [static_cast<std::size_t>(sample.sampleIndex)];
+  }
+  for (int pointIndex = 1; pointIndex <= pointCount; ++pointIndex) {
+    const auto &pointCounts = counts[static_cast<std::size_t>(pointIndex)];
+    for (int sampleIndex = 1; sampleIndex <= kCalibrationSamplesRequiredPerPoint; ++sampleIndex) {
+      if (pointCounts[static_cast<std::size_t>(sampleIndex)] != 1) {
+        if (error != nullptr) {
+          *error = QStringLiteral("校准点 %1 必须恰好包含编号 1 到 %2 的五个样本。")
+                       .arg(pointIndex)
+                       .arg(kCalibrationSamplesRequiredPerPoint);
+        }
+        return false;
+      }
+    }
+  }
+  if (resolvedPointCount != nullptr) {
+    *resolvedPointCount = pointCount;
+  }
+  return true;
+}
+
 bool hasExactlyRequiredSamplesPerPoint(const std::vector<NinePointSample> &samples,
                                        QString *error) {
   if (samples.size() != static_cast<std::size_t>(kCalibrationRequiredSampleCount)) {
@@ -434,11 +495,14 @@ bool appendValidationErrors(const std::vector<const NinePointSample *> &validati
   return errors->size() == errorCountBefore + validation.size();
 }
 
-ModelReport makeCrossValidationReport(CalibrationModel model, const std::vector<ValidationError> &errors) {
+ModelReport makeCrossValidationReport(CalibrationModel model,
+                                      const std::vector<ValidationError> &errors,
+                                      int pointCount = kCalibrationPointCount) {
   ModelReport report{model};
-  report.validationFoldCount = kCalibrationPointCount;
+  const int expectedSampleCount = pointCount * kCalibrationSamplesRequiredPerPoint;
+  report.validationFoldCount = pointCount;
   report.validationCount = static_cast<int>(errors.size());
-  if (report.validationCount != kCalibrationRequiredSampleCount) {
+  if (report.validationCount != expectedSampleCount) {
     report.failureReason = QStringLiteral("留点验证缺少有效样本。");
     return report;
   }
@@ -472,15 +536,18 @@ ModelReport makeCrossValidationReport(CalibrationModel model, const std::vector<
 }
 
 MapT6Model fitAndCrossValidateMapT6(const std::vector<NinePointSample> &samples,
-                                    const SceneCameraIntrinsics &intrinsics, const QString &sampleError) {
+                                    const SceneCameraIntrinsics &intrinsics,
+                                    const QString &sampleError,
+                                    int pointCount = kCalibrationPointCount) {
   MapT6Model finalModel;
   if (!sampleError.isEmpty()) {
     finalModel.report.failureReason = sampleError;
     return finalModel;
   }
+  const int expectedSampleCount = pointCount * kCalibrationSamplesRequiredPerPoint;
   std::vector<ValidationError> errors;
-  errors.reserve(kCalibrationRequiredSampleCount);
-  for (int heldOutPointIndex = 1; heldOutPointIndex <= kCalibrationPointCount;
+  errors.reserve(static_cast<std::size_t>(expectedSampleCount));
+  for (int heldOutPointIndex = 1; heldOutPointIndex <= pointCount;
        ++heldOutPointIndex) {
     const Split split = splitForHeldOutPoint(samples, heldOutPointIndex);
     MapT6Model foldModel;
@@ -497,14 +564,14 @@ MapT6Model fitAndCrossValidateMapT6(const std::vector<NinePointSample> &samples,
       return finalModel;
     }
   }
-  ModelReport report = makeCrossValidationReport(CalibrationModel::MapT6, errors);
+  ModelReport report = makeCrossValidationReport(CalibrationModel::MapT6, errors, pointCount);
   MapT6Model fullModel;
   if (!report.valid || !fitMapT6Parameters(allSamples(samples), intrinsics, &fullModel)) {
     if (report.valid) {
       report.valid = false;
       report.failureReason =
           QStringLiteral("MapT6 最终 %1 对拟合失败：%2")
-              .arg(kCalibrationRequiredSampleCount)
+              .arg(expectedSampleCount)
               .arg(fullModel.report.failureReason);
     }
     finalModel.report = report;
@@ -518,15 +585,17 @@ MapT6Model fitAndCrossValidateMapT6(const std::vector<NinePointSample> &samples,
 
 GazeQuadraticModel fitAndCrossValidateQuadratic(const std::vector<NinePointSample> &samples,
                                                 const SceneCameraIntrinsics &intrinsics,
-                                                const QString &sampleError) {
+                                                const QString &sampleError,
+                                                int pointCount = kCalibrationPointCount) {
   GazeQuadraticModel finalModel;
   if (!sampleError.isEmpty()) {
     finalModel.report.failureReason = sampleError;
     return finalModel;
   }
+  const int expectedSampleCount = pointCount * kCalibrationSamplesRequiredPerPoint;
   std::vector<ValidationError> errors;
-  errors.reserve(kCalibrationRequiredSampleCount);
-  for (int heldOutPointIndex = 1; heldOutPointIndex <= kCalibrationPointCount;
+  errors.reserve(static_cast<std::size_t>(expectedSampleCount));
+  for (int heldOutPointIndex = 1; heldOutPointIndex <= pointCount;
        ++heldOutPointIndex) {
     const Split split = splitForHeldOutPoint(samples, heldOutPointIndex);
     GazeQuadraticModel foldModel;
@@ -543,14 +612,14 @@ GazeQuadraticModel fitAndCrossValidateQuadratic(const std::vector<NinePointSampl
       return finalModel;
     }
   }
-  ModelReport report = makeCrossValidationReport(CalibrationModel::GazeAnglesQuadratic, errors);
+  ModelReport report = makeCrossValidationReport(CalibrationModel::GazeAnglesQuadratic, errors, pointCount);
   GazeQuadraticModel fullModel;
   if (!report.valid || !fitQuadraticParameters(allSamples(samples), intrinsics, &fullModel)) {
     if (report.valid) {
       report.valid = false;
       report.failureReason =
           QStringLiteral("注视角二次模型最终 %1 对拟合失败：%2")
-              .arg(kCalibrationRequiredSampleCount)
+              .arg(expectedSampleCount)
               .arg(fullModel.report.failureReason);
     }
     finalModel.report = report;
@@ -790,6 +859,13 @@ bool hasCompleteCalibrationSampleSet(const std::vector<NinePointSample> &samples
   return hasExactlyRequiredSamplesPerPoint(samples, error);
 }
 
+bool hasVariablePointCalibrationSampleSet(const std::vector<NinePointSample> &samples,
+                                          int minimumPointCount,
+                                          int *resolvedPointCount,
+                                          QString *error) {
+  return hasVariableRequiredSamplesPerPoint(samples, minimumPointCount, resolvedPointCount, error);
+}
+
 bool MapT6Model::predict(const cv::Vec3d &sphereCenterEye, const cv::Vec3d &circleNormalEye,
                          QPointF *prediction) const {
   return report.valid && mapT6PredictRaw(*this, sphereCenterEye, circleNormalEye, prediction);
@@ -882,14 +958,20 @@ bool loadSceneCameraIntrinsics(const QString &path, SceneCameraIntrinsics *intri
 }
 
 ModelComparison fitAndSelectCalibrationModels(const std::vector<NinePointSample> &samples,
-                                              const SceneCameraIntrinsics &intrinsics) {
+                                              const SceneCameraIntrinsics &intrinsics,
+                                              bool variablePointCount) {
   ModelComparison comparison;
   QString sampleError;
-  if (hasCompleteCalibrationSampleSet(samples, &sampleError)) {
+  int pointCount = kCalibrationPointCount;
+  const bool validSamples = variablePointCount
+      ? hasVariablePointCalibrationSampleSet(
+            samples, kMinimumRealWorldCalibrationPoints, &pointCount, &sampleError)
+      : hasCompleteCalibrationSampleSet(samples, &sampleError);
+  if (validSamples) {
     sampleError.clear();
   }
-  comparison.mapT6 = fitAndCrossValidateMapT6(samples, intrinsics, sampleError);
-  comparison.quadratic = fitAndCrossValidateQuadratic(samples, intrinsics, sampleError);
+  comparison.mapT6 = fitAndCrossValidateMapT6(samples, intrinsics, sampleError, pointCount);
+  comparison.quadratic = fitAndCrossValidateQuadratic(samples, intrinsics, sampleError, pointCount);
   if (comparison.mapT6.report.valid && !comparison.quadratic.report.valid) {
     comparison.selected = CalibrationModel::MapT6;
   } else if (!comparison.mapT6.report.valid && comparison.quadratic.report.valid) {
@@ -983,7 +1065,8 @@ CyclopeanQuadraticModel fitCyclopeanQuadraticModel(
     const std::vector<NinePointSample> &targetSamples,
     const std::vector<BinocularCalibrationSample> &binocularSamples,
     const SceneCameraIntrinsics &intrinsics,
-    const BinocularRigExtrinsics &rig) {
+    const BinocularRigExtrinsics &rig,
+    bool variablePointCount) {
   CyclopeanQuadraticModel model;
   model.rig = rig;
   if (targetSamples.size() != binocularSamples.size()) {
@@ -1039,15 +1122,20 @@ CyclopeanQuadraticModel fitCyclopeanQuadraticModel(
   }
 
   QString sampleError;
-  if (hasCompleteCalibrationSampleSet(targetSamples, &sampleError)) {
+  int pointCount = kCalibrationPointCount;
+  const bool validSamples = variablePointCount
+      ? hasVariablePointCalibrationSampleSet(
+            targetSamples, kMinimumRealWorldCalibrationPoints, &pointCount, &sampleError)
+      : hasCompleteCalibrationSampleSet(targetSamples, &sampleError);
+  if (validSamples) {
     sampleError.clear();
   }
   model.eyes[0] =
-      fitAndCrossValidateQuadratic(eyeSamples[0], intrinsics, sampleError);
+      fitAndCrossValidateQuadratic(eyeSamples[0], intrinsics, sampleError, pointCount);
   model.eyes[1] =
-      fitAndCrossValidateQuadratic(eyeSamples[1], intrinsics, sampleError);
+      fitAndCrossValidateQuadratic(eyeSamples[1], intrinsics, sampleError, pointCount);
   model.mapping =
-      fitAndCrossValidateQuadratic(fusedSamples, intrinsics, sampleError);
+      fitAndCrossValidateQuadratic(fusedSamples, intrinsics, sampleError, pointCount);
   model.valid = model.eyes[0].report.valid && model.eyes[1].report.valid &&
                 model.mapping.report.valid;
   if (!model.valid) {
@@ -1196,7 +1284,11 @@ bool writeNinePointCalibrationResult(const std::filesystem::path &directory, con
   QJsonObject root;
   root.insert(QStringLiteral("version"), 1);
   root.insert(QStringLiteral("calibration_mode"), mode);
-  root.insert(QStringLiteral("target_count"), kCalibrationPointCount);
+  int actualTargetCount = kCalibrationPointCount;
+  if (samples.size() > 0 && (samples.size() % static_cast<std::size_t>(kCalibrationSamplesRequiredPerPoint)) == 0) {
+    actualTargetCount = static_cast<int>(samples.size() / static_cast<std::size_t>(kCalibrationSamplesRequiredPerPoint));
+  }
+  root.insert(QStringLiteral("target_count"), actualTargetCount);
   root.insert(QStringLiteral("samples_per_point"), kCalibrationSamplesRequiredPerPoint);
   root.insert(QStringLiteral("selected_model"), calibrationModelName(comparison.selected));
   root.insert(QStringLiteral("status_text"), comparison.statusText());

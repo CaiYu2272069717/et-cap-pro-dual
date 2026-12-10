@@ -598,6 +598,20 @@ protected:
     return (point - canvasOffset()) / (scale <= 0.0 ? 1.0 : scale);
   }
 
+  [[nodiscard]] qreal rightRailExtraDesignX() const {
+    const qreal scale = canvasScale();
+    if (scale <= 0.0) {
+      return 0.0;
+    }
+    const qreal widgetRightInDesign = (width() - canvasOffset().x()) / scale;
+    return std::max<qreal>(0.0, widgetRightInDesign - kCanvasWidth);
+  }
+
+  [[nodiscard]] QPointF rightRailDesignPoint(const QPointF &point) const {
+    const QPointF mapped = designPoint(point);
+    return QPointF(mapped.x() - rightRailExtraDesignX(), mapped.y());
+  }
+
   void beginCanvas(QPainter &painter, const QColor &canvasColor) const {
     painter.fillRect(rect(), canvasColor);
     painter.translate(canvasOffset());
@@ -1154,6 +1168,12 @@ protected:
   void paintEvent(QPaintEvent *) override {
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, true);
+    if (width() != 1088 || height() != 700) {
+      const qreal scale = std::min(width() / 1088.0, height() / 700.0);
+      painter.translate(width() * 0.5, height() * 0.5);
+      painter.scale(scale, scale);
+      painter.translate(-576.0, -350.0);
+    }
 
     const bool emphasized = dragActive_ || underMouse() || hasFocus() || isDown();
     const QColor contentColor =
@@ -1365,7 +1385,9 @@ protected:
     painter.setRenderHint(QPainter::Antialiasing, true);
     beginCanvas(painter, color("#000000"));
     painter.fillRect(QRectF(0, 0, 1088, 700), color("#000000"));
-    painter.fillRect(QRectF(1088, 0, 64, 700), color("#101010"));
+    painter.save();
+    painter.translate(rightRailExtraDesignX(), 0.0);
+    painter.fillRect(QRectF(1088, -1000, 64, 2700), color("#101010"));
 
     for (const Action action : kAcquisitionActions) {
       painter.save();
@@ -1374,6 +1396,7 @@ protected:
                         action == Action::Playback);
       painter.restore();
     }
+    painter.restore();
   }
 
   void resizeEvent(QResizeEvent *event) override {
@@ -1382,7 +1405,7 @@ protected:
   }
 
   void mouseMoveEvent(QMouseEvent *event) override {
-    const QPointF point = designPoint(event->position());
+    const QPointF point = rightRailDesignPoint(event->position());
     const Action next = toolbarHitAction(point);
     const bool nextHoverValid = isToolbarActionHit(point, next);
     if (next != hoveredAction_ || nextHoverValid != hoverValid_) {
@@ -1404,7 +1427,7 @@ protected:
 
   void mousePressEvent(QMouseEvent *event) override {
     if (event->button() == Qt::LeftButton) {
-      const QPointF point = designPoint(event->position());
+      const QPointF point = rightRailDesignPoint(event->position());
       const Action action = toolbarHitAction(point);
       if (isToolbarActionHit(point, action)) {
         if (action == Action::Playback) {
@@ -1440,13 +1463,13 @@ private:
   }
 
   void layoutChildren() {
+    const int sidebarWidth = qRound(64.0 * canvasScale());
+    const QRect contentRect(0, 0, std::max(1, width() - sidebarWidth), std::max(1, height()));
     if (player_ != nullptr) {
-      player_->setGeometry(
-          designRectToWidgetRect(QRectF(0, 0, 1088, 700)));
+      player_->setGeometry(contentRect);
     }
     if (dropAreaButton_ != nullptr) {
-      dropAreaButton_->setGeometry(
-          designRectToWidgetRect(QRectF(0, 0, 1088, 700)));
+      dropAreaButton_->setGeometry(contentRect);
     }
   }
 
@@ -1575,6 +1598,7 @@ public:
     qWarning("launch checkpoint: camera configuration applied");
     calibrationTargetWindow_.setCancelledCallback([this] { cancelCalibration(); });
     initializeRecordingConfirmationButtons();
+    initializeRealWorldCalibrationButtons();
   }
 
   ~AcquisitionPage() override {
@@ -2698,6 +2722,7 @@ protected:
     drawCameraCard(painter);
     drawDiagnostics(painter);
     drawStatus(painter);
+    drawRealWorldCalibrationOverlay(painter);
     drawApplicationLicenseWarning(painter);
     drawControls(painter);
     drawPanel(painter);
@@ -2706,31 +2731,33 @@ protected:
   void resizeEvent(QResizeEvent *event) override {
     CanvasPage::resizeEvent(event);
     layoutRecordingConfirmationButtons();
+    layoutRealWorldCalibrationButtons();
   }
 
   void mouseMoveEvent(QMouseEvent *event) override {
     const QPointF point = designPoint(event->position());
+    const QPointF railPoint = rightRailDesignPoint(event->position());
     if (draggingOverlayOpacity_) {
-      setOverlayOpacityFromPoint(point);
+      setOverlayOpacityFromPoint(railPoint);
       update();
       return;
     }
     if (draggingEyePreviewSize_) {
-      setEyePreviewScaleFromPoint(point);
+      setEyePreviewScaleFromPoint(railPoint);
       update();
       return;
     }
-    const Action next = hitAction(point);
-    const bool nextHoverValid = isActionHit(point, next);
+    const Action next = hitAction(railPoint);
+    const bool nextHoverValid = isActionHit(railPoint, next);
     const bool nextSaveLocationHovered =
         panel_ == Panel::Settings &&
-        saveLocationRect(panelTop(Panel::Settings)).contains(point);
+        saveLocationRect(panelTop(Panel::Settings)).contains(railPoint);
     const bool nextGazeColorHovered =
         panel_ == Panel::Settings &&
-        gazeColorSwatchAt(point, panelTop(Panel::Settings)) >= 0;
+        gazeColorSwatchAt(railPoint, panelTop(Panel::Settings)) >= 0;
     const bool nextInfoFeedbackHovered =
         panel_ == Panel::Info &&
-        infoFeedbackButtonRect(panelTop(Panel::Info)).contains(point);
+        infoFeedbackButtonRect(panelTop(Panel::Info)).contains(railPoint);
     const bool nextBannerFeedbackHovered =
         bannerFeedbackButtonVisible() &&
         activeBannerButtonRect().contains(point);
@@ -2787,11 +2814,12 @@ protected:
       }
       return;
     }
-    if (handlePanelClick(point)) {
+    const QPointF railPoint = rightRailDesignPoint(event->position());
+    if (handlePanelClick(railPoint)) {
       return;
     }
-    const Action action = hitAction(point);
-    if (isActionHit(point, action)) {
+    const Action action = hitAction(railPoint);
+    if (isActionHit(railPoint, action)) {
       execute(action);
       return;
     }
@@ -2873,6 +2901,135 @@ private:
       recordingConfirmationHorizontalPadding_ = horizontalPadding;
       recordingConfirmationBorderRadius_ = borderRadius;
     }
+  }
+
+  void initializeRealWorldCalibrationButtons() {
+    auto makeBtn = [this](const QString &text, const QString &objName) {
+      auto *btn = new QPushButton(text, this);
+      btn->setObjectName(objName);
+      btn->setFocusPolicy(Qt::StrongFocus);
+      btn->setAutoDefault(false);
+      btn->setCursor(Qt::PointingHandCursor);
+      return btn;
+    };
+    realWorldNextButton_ = makeBtn(QStringLiteral("确认下一校准点"), QStringLiteral("realWorldNextButton"));
+    realWorldFinishButton_ = makeBtn(QStringLiteral("结束校准"), QStringLiteral("realWorldFinishButton"));
+    realWorldCancelButton_ = makeBtn(QStringLiteral("取消校准"), QStringLiteral("realWorldCancelButton"));
+    connect(realWorldNextButton_, &QPushButton::clicked, this, [this] {
+      confirmRealWorldNextPoint();
+    });
+    connect(realWorldFinishButton_, &QPushButton::clicked, this, [this] {
+      finishRealWorldCalibration();
+    });
+    connect(realWorldCancelButton_, &QPushButton::clicked, this, [this] {
+      cancelCalibration();
+    });
+    updateRealWorldCalibrationButtons();
+  }
+
+  void layoutRealWorldCalibrationButtons() {
+    if (realWorldNextButton_ == nullptr || realWorldFinishButton_ == nullptr ||
+        realWorldCancelButton_ == nullptr) {
+      return;
+    }
+    realWorldNextButton_->setGeometry(designRectToWidgetRect(QRectF(318, 616, 176, 38)));
+    realWorldFinishButton_->setGeometry(designRectToWidgetRect(QRectF(510, 616, 140, 38)));
+    realWorldCancelButton_->setGeometry(designRectToWidgetRect(QRectF(666, 616, 110, 38)));
+    const qreal scale = canvasScale();
+    const int fontPx = std::max(10, qRound(13.0 * scale));
+    const QString primaryStyle = QStringLiteral(
+        "QPushButton { background: #D52B31; color: #FFFFFF; border: none; font-family: 'Noto Sans CJK SC', 'Microsoft YaHei UI'; font-size: %1px; font-weight: 600; }"
+        "QPushButton:hover { background: #E63940; }"
+        "QPushButton:disabled { background: #2D2D33; color: #707078; }").arg(fontPx);
+    const QString finishStyle = QStringLiteral(
+        "QPushButton { background: #1D7A46; color: #FFFFFF; border: none; font-family: 'Noto Sans CJK SC', 'Microsoft YaHei UI'; font-size: %1px; font-weight: 600; }"
+        "QPushButton:hover { background: #239355; }"
+        "QPushButton:disabled { background: #2D2D33; color: #707078; }").arg(fontPx);
+    const QString cancelStyle = QStringLiteral(
+        "QPushButton { background: #242429; color: #D8D8DE; border: 1px solid #44444C; font-family: 'Noto Sans CJK SC', 'Microsoft YaHei UI'; font-size: %1px; font-weight: 500; }"
+        "QPushButton:hover { background: #32323A; color: #FFFFFF; }").arg(fontPx);
+    realWorldNextButton_->setStyleSheet(primaryStyle);
+    realWorldFinishButton_->setStyleSheet(finishStyle);
+    realWorldCancelButton_->setStyleSheet(cancelStyle);
+  }
+
+  void updateRealWorldCalibrationButtons() {
+    const bool activeRealWorld =
+        calibrationRunState_ == CalibrationRunState::WaitingForTarget &&
+        calibrationMode_ == CalibrationMode::RealWorld;
+    if (realWorldNextButton_ != nullptr) {
+      realWorldNextButton_->setVisible(activeRealWorld);
+      realWorldNextButton_->setEnabled(activeRealWorld && realWorldAwaitingConfirm_);
+      if (activeRealWorld) {
+        realWorldNextButton_->raise();
+      }
+    }
+    if (realWorldFinishButton_ != nullptr) {
+      realWorldFinishButton_->setVisible(activeRealWorld);
+      realWorldFinishButton_->setEnabled(
+          activeRealWorld && realWorldCompletedPoints_ >= etcap::kMinimumRealWorldCalibrationPoints);
+      if (activeRealWorld) {
+        realWorldFinishButton_->raise();
+      }
+    }
+    if (realWorldCancelButton_ != nullptr) {
+      realWorldCancelButton_->setVisible(activeRealWorld);
+      realWorldCancelButton_->setEnabled(activeRealWorld);
+      if (activeRealWorld) {
+        realWorldCancelButton_->raise();
+      }
+    }
+    if (activeRealWorld) {
+      layoutRealWorldCalibrationButtons();
+    }
+  }
+
+  void drawRealWorldCalibrationOverlay(QPainter &painter) {
+    if (calibrationRunState_ != CalibrationRunState::WaitingForTarget ||
+        calibrationMode_ != CalibrationMode::RealWorld) {
+      return;
+    }
+    painter.save();
+    const QRectF cardRect(284, 540, 520, 128);
+    painter.setBrush(QColor(16, 16, 18, 228));
+    painter.setPen(QPen(realWorldAwaitingConfirm_ ? QColor("#30d158") : QColor("#44444c"), 1.5));
+    painter.drawRect(cardRect);
+    const int currentSamples = calibrationSampleCountForPoint(realWorldPointIndex_);
+    setPainterFont(painter, 15, QFont::DemiBold, 0.3);
+    if (realWorldAwaitingConfirm_) {
+      painter.setPen(QColor("#30d158"));
+      painter.drawText(
+          QRectF(cardRect.left() + 18, cardRect.top() + 12, cardRect.width() - 36, 26),
+          Qt::AlignHCenter | Qt::AlignVCenter,
+          QStringLiteral("第 %1 点校准完成！（已完成 %2 点）")
+              .arg(realWorldPointIndex_)
+              .arg(realWorldCompletedPoints_));
+    } else {
+      painter.setPen(QColor("#f5f5f7"));
+      painter.drawText(
+          QRectF(cardRect.left() + 18, cardRect.top() + 12, cardRect.width() - 36, 26),
+          Qt::AlignHCenter | Qt::AlignVCenter,
+          QStringLiteral("真实世界校准 · 第 %1 点（已完成 %2 点 · 样本 %3/%4）")
+              .arg(realWorldPointIndex_)
+              .arg(realWorldCompletedPoints_)
+              .arg(currentSamples)
+              .arg(etcap::kCalibrationSamplesRequiredPerPoint));
+    }
+    setPainterFont(painter, 11, QFont::Normal, 0.2);
+    painter.setPen(QColor("#b8b8c0"));
+    const QString subHint = realWorldAwaitingConfirm_
+        ? (realWorldCompletedPoints_ >= etcap::kMinimumRealWorldCalibrationPoints
+               ? QStringLiteral("请移动标定卡片后点击「确认下一校准点」，或点击「结束校准」生成模型")
+               : QStringLiteral("请移动标定卡片后点击「确认下一校准点」（至少完成 %1 点后可结束校准）")
+                     .arg(etcap::kMinimumRealWorldCalibrationPoints))
+        : (calibrationStatusText_.isEmpty()
+               ? QStringLiteral("请被试注视真实世界中的标定圆点卡片中心")
+               : calibrationStatusText_);
+    painter.drawText(
+        QRectF(cardRect.left() + 18, cardRect.top() + 42, cardRect.width() - 36, 24),
+        Qt::AlignHCenter | Qt::AlignVCenter,
+        QFontMetrics(painter.font()).elidedText(subHint, Qt::ElideRight, static_cast<int>(cardRect.width() - 36)));
+    painter.restore();
   }
 
   void setRecordingConfirmationButtonsVisible(bool visible) {
@@ -3694,7 +3851,7 @@ private:
           if (etcap::isBuiltInOrVirtualCamera(dev)) {
             ++builtInSkipped;
           }
-          if (dev.vid == etcap::kLiteSceneCameraVid && dev.pid == etcap::kLiteSceneCameraPid) {
+          if (etcap::isAnyLiteSceneCamera(dev)) {
             hasLiteScene = true;
           }
           if (dev.vid == etcap::kLiteEyeCameraVid && dev.pid == etcap::kLiteEyeCameraPid) {
@@ -3743,7 +3900,7 @@ private:
         int liteEyeCount = 0;
         QStringList ids;
         for (const auto &dev : cameraDevices_) {
-          if (dev.vid == etcap::kLiteSceneCameraVid && dev.pid == etcap::kLiteSceneCameraPid) {
+          if (etcap::isAnyLiteSceneCamera(dev)) {
             hasLiteScene = true;
           }
           if (dev.vid == etcap::kLiteEyeCameraVid && dev.pid == etcap::kLiteEyeCameraPid) {
@@ -3776,7 +3933,9 @@ private:
       stopNearEyeProcessor();
       stopAllCameraStreams();
       capturePipelineStarted_ = false;
-      setHardwareKitConfiguration(kit, liteHighFps_);
+      const bool targetLiteHighFps =
+          hardwareKitPinnedByUser_ ? liteHighFps_ : etcap::isLiteEyeHighFpsEnabled();
+      setHardwareKitConfiguration(kit, targetLiteHighFps);
     } else if (currentKitStillBound) {
       // Never restart active cameras just because another kit or webcam appeared.
       return;
@@ -4111,6 +4270,7 @@ private:
     }
     if (kit == etcap::HardwareKit::Unknown) {
       hardwareKitPinnedByUser_ = false;
+      liteHighFps_ = etcap::isLiteEyeHighFpsEnabled();
       if (deviceRefreshFuture_.valid()) {
         ++deviceRefreshGeneration_;
       } else {
@@ -4167,7 +4327,13 @@ private:
     QString key = cameraSelectionKey(role);
     if (!hardwareKitPinnedByUser_ && !cameraDevicesInjectedForTest_ && !key.isEmpty()) {
       const auto *storedDevice = etcap::cameraDeviceForKey(cameraDevices_, key);
-      if (storedDevice == nullptr || storedDevice->hardwareKit != activeHardwareKit_) {
+      const bool allowedSharedScene =
+          role == CameraRole::Scene && storedDevice != nullptr &&
+          etcap::isAnyLiteSceneCamera(*storedDevice) &&
+          (activeHardwareKit_ == etcap::HardwareKit::ThreeUsbLite ||
+           activeHardwareKit_ == etcap::HardwareKit::ProV1);
+      if (storedDevice == nullptr ||
+          (storedDevice->hardwareKit != activeHardwareKit_ && !allowedSharedScene)) {
         key.clear();
       }
     }
@@ -4636,7 +4802,7 @@ private:
       autoKit->setCheckable(true);
       autoKit->setChecked(!hardwareKitPinnedByUser_);
       connect(autoKit, &QAction::triggered, this, [this] {
-        selectHardwareKit(etcap::HardwareKit::Unknown, liteHighFps_);
+        selectHardwareKit(etcap::HardwareKit::Unknown, false);
       });
       QAction *proV1 = kitMenu->addAction(QStringLiteral("Pro（单右眼 240fps）"));
       proV1->setCheckable(true);
@@ -5713,6 +5879,8 @@ private:
     calibrationSessionDir_.clear();
     calibrationRunState_ = CalibrationRunState::Failed;
     calibrationStatusText_ = std::move(status);
+    realWorldAwaitingConfirm_ = false;
+    updateRealWorldCalibrationButtons();
     deactivateMappingForNewWearer();
     resumeCalibrationEyeModels();
   }
@@ -5738,14 +5906,21 @@ private:
   }
 
   [[nodiscard]] QString calibrationModeName() const {
-    return QStringLiteral("屏幕十六点");
+    return calibrationMode_ == CalibrationMode::RealWorld
+               ? QStringLiteral("真实世界校准")
+               : QStringLiteral("屏幕十六点");
   }
 
   [[nodiscard]] QString calibrationOutputModeName() const {
-    return QStringLiteral("screen-n16");
+    return calibrationMode_ == CalibrationMode::RealWorld
+               ? QStringLiteral("real-world")
+               : QStringLiteral("screen-n16");
   }
 
   [[nodiscard]] int currentCalibrationPointId() const {
+    if (calibrationMode_ == CalibrationMode::RealWorld) {
+      return std::max(1, realWorldPointIndex_);
+    }
     if (screenPointIndex_ < 0 || screenPointIndex_ >= etcap::kCalibrationPointCount) {
       return 1;
     }
@@ -5753,12 +5928,32 @@ private:
     return std::clamp(id, 1, etcap::kCalibrationPointCount);
   }
 
+  [[nodiscard]] int calibrationSampleCountForPoint(int pointId) const {
+    if (calibrationMode_ == CalibrationMode::RealWorld) {
+      if (pointId < 1 || pointId > static_cast<int>(realWorldSamplesPerPoint_.size())) {
+        return 0;
+      }
+      return realWorldSamplesPerPoint_[static_cast<std::size_t>(pointId - 1)];
+    }
+    return etcap::calibrationPointSampleCount(calibrationSamplesPerPoint_, pointId);
+  }
+
+  [[nodiscard]] int calibrationBinocularPairCountForPoint(int pointId) const {
+    if (calibrationMode_ == CalibrationMode::RealWorld) {
+      if (pointId < 1 || pointId > static_cast<int>(realWorldBinocularPairsPerPoint_.size())) {
+        return 0;
+      }
+      return realWorldBinocularPairsPerPoint_[static_cast<std::size_t>(pointId - 1)];
+    }
+    return etcap::calibrationPointSampleCount(calibrationBinocularPairsPerPoint_, pointId);
+  }
+
   [[nodiscard]] QPointF calibrationPointNormalizedForId(int pointId) const {
     const int idx = std::clamp(pointId - 1, 0, etcap::kCalibrationPointCount - 1);
     return calibrationGridPoints_[static_cast<std::size_t>(idx)];
   }
 
-  bool startCalibration(QScreen *targetScreen = nullptr) {
+  bool startCalibration(QScreen *targetScreen = nullptr, CalibrationMode mode = CalibrationMode::Screen) {
     if (recording_) {
       actionFeedback_ = QStringLiteral("请先停止录制，再开始校准");
       return false;
@@ -5818,10 +6013,16 @@ private:
       }
     }
 
+    calibrationMode_ = mode;
     calibrationSamples_.clear();
     binocularCalibrationSamples_.clear();
     calibrationSamplesPerPoint_.fill(0);
     calibrationBinocularPairsPerPoint_.fill(0);
+    realWorldSamplesPerPoint_.assign(1, 0);
+    realWorldBinocularPairsPerPoint_.assign(1, 0);
+    realWorldPointIndex_ = 1;
+    realWorldCompletedPoints_ = 0;
+    realWorldAwaitingConfirm_ = false;
     calibrationTarget_ = etcap::CalibrationTarget{};
     screenPointIndex_ = 0;
     lastCalibrationEyeSequence_ = std::numeric_limits<uint32_t>::max();
@@ -5859,14 +6060,23 @@ private:
       std::mt19937 rng(rd());
       std::shuffle(calibrationPointOrder_.begin(), calibrationPointOrder_.end(), rng);
     }
-    const int firstPointId = currentCalibrationPointId();
-    calibrationTargetWindow_.begin(screen);
-    calibrationTargetWindow_.showProgress(0);
-    calibrationTargetWindow_.showPoint(firstPointId, calibrationPointNormalizedForId(firstPointId));
-    calibrationPointElapsed_.restart();
-    updateCalibrationStatus(1, 0,
-                            QStringLiteral("目标显示后等待 0.50 s 再开始稳定性判定"));
+    if (calibrationMode_ == CalibrationMode::RealWorld) {
+      calibrationPointElapsed_.restart();
+      updateRealWorldCalibrationButtons();
+      updateCalibrationStatus(1, 0,
+                              QStringLiteral("请被试注视真实世界标定圆点卡片"));
+    } else {
+      const int firstPointId = currentCalibrationPointId();
+      calibrationTargetWindow_.begin(screen);
+      calibrationTargetWindow_.showProgress(0);
+      calibrationTargetWindow_.showPoint(firstPointId, calibrationPointNormalizedForId(firstPointId));
+      calibrationPointElapsed_.restart();
+      updateRealWorldCalibrationButtons();
+      updateCalibrationStatus(1, 0,
+                              QStringLiteral("目标显示后等待 0.50 s 再开始稳定性判定"));
+    }
     refreshStatus();
+    update();
     return true;
   }
 
@@ -5891,8 +6101,58 @@ private:
     mappedGazeValid_ = false;
     mappedGazeStatus_.clear();
     resumeCalibrationEyeModels();
+    realWorldAwaitingConfirm_ = false;
+    updateRealWorldCalibrationButtons();
     calibrationStatusText_ = QStringLiteral("校准已取消");
     refreshStatus();
+    update();
+  }
+
+  void confirmRealWorldNextPoint() {
+    if (!calibrationRunning() || calibrationMode_ != CalibrationMode::RealWorld ||
+        !realWorldAwaitingConfirm_) {
+      return;
+    }
+    ++realWorldPointIndex_;
+    if (static_cast<int>(realWorldSamplesPerPoint_.size()) < realWorldPointIndex_) {
+      realWorldSamplesPerPoint_.resize(static_cast<std::size_t>(realWorldPointIndex_), 0);
+    }
+    if (static_cast<int>(realWorldBinocularPairsPerPoint_.size()) < realWorldPointIndex_) {
+      realWorldBinocularPairsPerPoint_.resize(static_cast<std::size_t>(realWorldPointIndex_), 0);
+    }
+    realWorldAwaitingConfirm_ = false;
+    calibrationTarget_ = etcap::CalibrationTarget{};
+    calibrationTargetSceneSequence_ = std::numeric_limits<uint32_t>::max();
+    screenTargetDetectionGate_.reset();
+    resetCalibrationStability();
+    calibrationJudgingStarted_ = false;
+    calibrationPointElapsed_.restart();
+    updateRealWorldCalibrationButtons();
+    updateCalibrationStatus(realWorldPointIndex_, 0,
+                            QStringLiteral("请被试注视下一个标定圆点位置"));
+    update();
+  }
+
+  void finishRealWorldCalibration() {
+    if (!calibrationRunning() || calibrationMode_ != CalibrationMode::RealWorld) {
+      return;
+    }
+    if (realWorldCompletedPoints_ < etcap::kMinimumRealWorldCalibrationPoints) {
+      actionFeedback_ = QStringLiteral("至少完成 %1 个校准点后才能结束校准")
+                            .arg(etcap::kMinimumRealWorldCalibrationPoints);
+      update();
+      return;
+    }
+    const std::size_t completedSamples =
+        static_cast<std::size_t>(realWorldCompletedPoints_) *
+        static_cast<std::size_t>(etcap::kCalibrationSamplesRequiredPerPoint);
+    if (calibrationSamples_.size() > completedSamples) {
+      calibrationSamples_.resize(completedSamples);
+    }
+    if (binocularMode_ && binocularCalibrationSamples_.size() > completedSamples) {
+      binocularCalibrationSamples_.resize(completedSamples);
+    }
+    finishCalibration();
     update();
   }
 
@@ -5974,7 +6234,7 @@ private:
             ? (eye0.timestampSeconds - sceneSnapshot_.steadySeconds) * 1000.0
             : std::numeric_limits<double>::quiet_NaN();
     const int targetId = currentCalibrationPointId();
-    const int pairCount = etcap::calibrationPointSampleCount(calibrationBinocularPairsPerPoint_, targetId);
+    const int pairCount = calibrationBinocularPairCountForPoint(targetId);
     const uint32_t leftEyeSequence =
         hasPair ? static_cast<uint32_t>(eye1.sequence) : nearEyeResult_.frame.sequence;
     const uint32_t rightEyeSequence =
@@ -6037,11 +6297,20 @@ private:
   }
 
   void updateCalibrationStatus(int pointIndex, int samplesForPoint, const QString &detail) {
-    calibrationStatusText_ = QStringLiteral("校准点 %1/%2：请稳定注视圆点（已采集 %3/%4）")
-                                 .arg(pointIndex)
-                                 .arg(etcap::kCalibrationPointCount)
-                                 .arg(samplesForPoint)
-                                 .arg(etcap::kCalibrationSamplesRequiredPerPoint);
+    if (calibrationMode_ == CalibrationMode::RealWorld) {
+      calibrationStatusText_ = detail.isEmpty()
+          ? QStringLiteral("真实世界校准 第 %1 点（已采集 %2/%3）")
+                .arg(pointIndex)
+                .arg(samplesForPoint)
+                .arg(etcap::kCalibrationSamplesRequiredPerPoint)
+          : detail;
+    } else {
+      calibrationStatusText_ = QStringLiteral("校准点 %1/%2：请稳定注视圆点（已采集 %3/%4）")
+                                   .arg(pointIndex)
+                                   .arg(etcap::kCalibrationPointCount)
+                                   .arg(samplesForPoint)
+                                   .arg(etcap::kCalibrationSamplesRequiredPerPoint);
+    }
     appendCalibrationGateDiagnostic(pointIndex, detail);
   }
 
@@ -6049,10 +6318,19 @@ private:
   appendCalibrationSample(int pointIndex, const etcap::CalibrationTarget &target) {
     etcap::CalibrationPointGateDecision unavailable;
     unavailable.rejection = etcap::CalibrationPointGateRejection::TargetUnavailable;
-    if (pointIndex < 1 || pointIndex > etcap::kCalibrationPointCount) {
+    const bool realWorldMode = calibrationMode_ == CalibrationMode::RealWorld;
+    if (pointIndex < 1 || (!realWorldMode && pointIndex > etcap::kCalibrationPointCount)) {
       return unavailable;
     }
     const std::size_t pointOffset = static_cast<std::size_t>(pointIndex - 1);
+    if (realWorldMode) {
+      if (realWorldSamplesPerPoint_.size() <= pointOffset) {
+        realWorldSamplesPerPoint_.resize(pointOffset + 1, 0);
+      }
+      if (realWorldBinocularPairsPerPoint_.size() <= pointOffset) {
+        realWorldBinocularPairsPerPoint_.resize(pointOffset + 1, 0);
+      }
+    }
     etcap::BinocularEyeObservation eye0;
     etcap::BinocularEyeObservation eye1;
     cv::Vec3d sceneRay;
@@ -6091,14 +6369,18 @@ private:
         binocularMode_ && hasPair ? eye1.timestampSeconds : nearEyeResult_.frame.steadySeconds;
     gateInput.rightEyeTimestampSeconds =
         binocularMode_ && hasPair ? eye0.timestampSeconds : rightNearEyeResult_.frame.steadySeconds;
-    gateInput.acceptedMonocularSampleCount = calibrationSamplesPerPoint_[pointOffset];
-    gateInput.acceptedBinocularPairCount = calibrationBinocularPairsPerPoint_[pointOffset];
+    gateInput.acceptedMonocularSampleCount =
+        realWorldMode ? realWorldSamplesPerPoint_[pointOffset]
+                      : calibrationSamplesPerPoint_[pointOffset];
+    gateInput.acceptedBinocularPairCount =
+        realWorldMode ? realWorldBinocularPairsPerPoint_[pointOffset]
+                      : calibrationBinocularPairsPerPoint_[pointOffset];
     const etcap::CalibrationPointGateDecision decision =
         etcap::evaluateCalibrationPointGate(gateInput);
     if (!decision.acceptSample) {
       return decision;
     }
-    int &sampleCount = calibrationSamplesPerPoint_[pointOffset];
+    int &sampleCount = realWorldMode ? realWorldSamplesPerPoint_[pointOffset] : calibrationSamplesPerPoint_[pointOffset];
     const pye3d::Pye3dResult &model = nearEyeResult_.eyeModel;
     etcap::NinePointSample sample;
     sample.pointIndex = pointIndex;
@@ -6146,7 +6428,11 @@ private:
           static_cast<uint32_t>(eye0.sequence);
       lastCalibrationBinocularEyeSequences_[1] =
           static_cast<uint32_t>(eye1.sequence);
-      ++calibrationBinocularPairsPerPoint_[pointOffset];
+      if (realWorldMode) {
+        ++realWorldBinocularPairsPerPoint_[pointOffset];
+      } else {
+        ++calibrationBinocularPairsPerPoint_[pointOffset];
+      }
     }
     ++sampleCount;
     lastCalibrationEyeSequence_ = sample.eyeSequence;
@@ -6207,14 +6493,24 @@ private:
     calibrationJudgingStarted_ = false;
     calibrationPointElapsed_.invalidate();
     calibrationTargetWindow_.finish();
+    realWorldAwaitingConfirm_ = false;
+    updateRealWorldCalibrationButtons();
+    const bool realWorldMode = calibrationMode_ == CalibrationMode::RealWorld;
     QString error;
-    if (!etcap::hasCompleteCalibrationSampleSet(calibrationSamples_, &error)) {
-      failCalibration(QStringLiteral("校准数据不完整，请重新校准"));
+    int resolvedPointCount = etcap::kCalibrationPointCount;
+    const bool samplesValid = realWorldMode
+        ? etcap::hasVariablePointCalibrationSampleSet(
+              calibrationSamples_, etcap::kMinimumRealWorldCalibrationPoints,
+              &resolvedPointCount, &error)
+        : etcap::hasCompleteCalibrationSampleSet(calibrationSamples_, &error);
+    if (!samplesValid) {
+      failCalibration(error.isEmpty() ? QStringLiteral("校准数据不完整，请重新校准") : error);
       return;
     }
-    if (binocularMode_ &&
-        binocularCalibrationSamples_.size() !=
-            static_cast<std::size_t>(etcap::kCalibrationRequiredSampleCount)) {
+    const std::size_t requiredSampleCount =
+        static_cast<std::size_t>(resolvedPointCount) *
+        static_cast<std::size_t>(etcap::kCalibrationSamplesRequiredPerPoint);
+    if (binocularMode_ && binocularCalibrationSamples_.size() != requiredSampleCount) {
       failCalibration(
           QStringLiteral("双目校准数据不完整，请重新校准"));
       return;
@@ -6225,12 +6521,13 @@ private:
       return;
     }
     activeSceneIntrinsics_ = intrinsics;
-    calibrationComparison_ = etcap::fitAndSelectCalibrationModels(calibrationSamples_, intrinsics);
+    calibrationComparison_ = etcap::fitAndSelectCalibrationModels(
+        calibrationSamples_, intrinsics, realWorldMode);
     activeCalibrationModel_ = calibrationComparison_.selected;
     cyclopeanQuadraticModel_ =
         binocularMode_ ? etcap::fitCyclopeanQuadraticModel(
                              calibrationSamples_, binocularCalibrationSamples_, intrinsics,
-                             activeBinocularRigExtrinsics_)
+                             activeBinocularRigExtrinsics_, realWorldMode)
                        : etcap::CyclopeanQuadraticModel{};
     std::string binocularError;
     const bool binocularFitSucceeded =
@@ -6325,6 +6622,7 @@ private:
     }
     calibrationRunState_ = CalibrationRunState::Completed;
     calibrationStatusText_.clear();
+    updateRealWorldCalibrationButtons();
     if (active_ && !completionImage.isNull()) {
       etcap::createCalibrationCompletionDialog(this, completionImage)->show();
     }
@@ -6334,11 +6632,11 @@ private:
     if (!calibrationRunning() || scenePreviewImage_.isNull()) {
       return;
     }
+    const bool realWorldMode = calibrationMode_ == CalibrationMode::RealWorld;
     const int pointIndex = currentCalibrationPointId();
-    const int displayStep = screenPointIndex_ + 1;
-    int sampleCount =
-        etcap::calibrationPointSampleCount(calibrationSamplesPerPoint_, pointIndex);
-    if (calibrationGapActive_) {
+    const int displayStep = realWorldMode ? realWorldPointIndex_ : (screenPointIndex_ + 1);
+    int sampleCount = calibrationSampleCountForPoint(pointIndex);
+    if (calibrationGapActive_ || (realWorldMode && realWorldAwaitingConfirm_)) {
       return;
     }
     if (!calibrationJudgingStarted_) {
@@ -6390,7 +6688,7 @@ private:
       return;
     }
     if (!calibrationTarget_.valid || pointIndex < 1 ||
-        pointIndex > etcap::kCalibrationPointCount) {
+        (!realWorldMode && pointIndex > etcap::kCalibrationPointCount)) {
       updateCalibrationStatus(displayStep, sampleCount,
                               calibrationTarget_.detail.isEmpty() ? QStringLiteral("等待目标识别")
                                                                   : calibrationTarget_.detail);
@@ -6403,9 +6701,20 @@ private:
     }
     const etcap::CalibrationPointGateDecision gateDecision =
         appendCalibrationSample(pointIndex, calibrationTarget_);
-    sampleCount = etcap::calibrationPointSampleCount(calibrationSamplesPerPoint_, pointIndex);
+    sampleCount = calibrationSampleCountForPoint(pointIndex);
     if (!gateDecision.advancePoint) {
       updateCalibrationStatus(displayStep, sampleCount, calibrationSampleWaitReason(gateDecision));
+      return;
+    }
+    if (realWorldMode) {
+      realWorldCompletedPoints_ = realWorldPointIndex_;
+      realWorldAwaitingConfirm_ = true;
+      updateRealWorldCalibrationButtons();
+      updateCalibrationStatus(
+          displayStep, sampleCount,
+          QStringLiteral("第 %1 点校准完成，请确认进入下一校准点或结束校准")
+              .arg(realWorldPointIndex_));
+      update();
       return;
     }
     calibrationTargetWindow_.showProgress(displayStep);
@@ -7057,7 +7366,8 @@ private:
 
   void drawControls(QPainter &painter) {
     painter.save();
-    painter.fillRect(QRectF(1088, 0, 64, 700), color("#101010"));
+    painter.translate(rightRailExtraDesignX(), 0.0);
+    painter.fillRect(QRectF(1088, -1000, 64, 2700), color("#101010"));
     drawRecordingDuration(painter);
     for (const Action action : kAcquisitionActions) {
       painter.save();
@@ -7112,6 +7422,7 @@ private:
       return;
     }
     painter.save();
+    painter.translate(rightRailExtraDesignX(), 0.0);
     painter.setOpacity(panelOpacity_);
     const Panel panel = renderedPanel_;
     const int top = panelTop(panel);
@@ -7658,11 +7969,20 @@ private:
       return calibrationPreparationDialog_;
     }
     auto *dialog = new CalibrationPreparationDialog(this);
-    dialog->setStartHandler([this, dialog] {
-      QScreen *target = selectedCalibrationScreen_ != nullptr
-                            ? selectedCalibrationScreen_.data()
-                            : dialog->screen();
-      return startCalibration(target);
+    dialog->setStartHandler([this, dialog](CalibrationMode mode) {
+      if (mode == CalibrationMode::RealWorld) {
+        selectedCalibrationScreen_ = nullptr;
+        return startCalibration(nullptr, CalibrationMode::RealWorld);
+      }
+      QScreen *chosenScreen = nullptr;
+      if (!promptCalibrationScreenSelection(&chosenScreen)) {
+        actionFeedback_ = QStringLiteral("已取消屏幕选择");
+        update();
+        return false;
+      }
+      selectedCalibrationScreen_ = chosenScreen;
+      QScreen *target = chosenScreen != nullptr ? chosenScreen : dialog->screen();
+      return startCalibration(target, CalibrationMode::Screen);
     });
     calibrationPreparationDialog_ = dialog;
     return dialog;
@@ -8044,18 +8364,13 @@ private:
         return;
       }
     }
-    QScreen *chosenScreen = nullptr;
-    if (!promptCalibrationScreenSelection(&chosenScreen)) {
-      actionFeedback_ = QStringLiteral("已取消屏幕选择");
-      update();
-      return;
-    }
-    selectedCalibrationScreen_ = chosenScreen;
-    actionFeedback_ = QStringLiteral("校准已准备好，请点击“开始”");
+    selectedCalibrationScreen_ = nullptr;
+    actionFeedback_ = QStringLiteral("请选择校准模式并点击“开始”");
     closePanel();
     CalibrationPreparationDialog *dialog = ensureCalibrationPreparationDialog();
-    if (chosenScreen != nullptr) {
-      const QRect area = chosenScreen->availableGeometry();
+    QScreen *hostScreen = window() != nullptr ? window()->screen() : QGuiApplication::primaryScreen();
+    if (hostScreen != nullptr) {
+      const QRect area = hostScreen->availableGeometry();
       dialog->move(area.center() - QPoint(dialog->width() / 2, dialog->height() / 2));
     }
     dialog->open();
@@ -9045,6 +9360,15 @@ private:
   QStringList demoRecordingPaths_;
   QPushButton *recordingConfirmButton_ = nullptr;
   QPushButton *recordingRecalibrateButton_ = nullptr;
+  QPushButton *realWorldNextButton_ = nullptr;
+  QPushButton *realWorldFinishButton_ = nullptr;
+  QPushButton *realWorldCancelButton_ = nullptr;
+  CalibrationMode calibrationMode_ = CalibrationMode::Screen;
+  std::vector<int> realWorldSamplesPerPoint_;
+  std::vector<int> realWorldBinocularPairsPerPoint_;
+  int realWorldPointIndex_ = 1;
+  int realWorldCompletedPoints_ = 0;
+  bool realWorldAwaitingConfirm_ = false;
   bool demoMode_ = false;
   bool demoPlaybackLoaded_ = false;
   QElapsedTimer demoFrameRateWindow_;

@@ -12,13 +12,21 @@ class QPushButton;
 class QQuickWidget;
 class QShowEvent;
 
-// Owns only the presentation that appears immediately before screen-point
-// calibration. The calibration workflow itself remains in AcquisitionPage.
+enum class CalibrationMode {
+  Screen,
+  RealWorld,
+};
+
+// Owns the calibration mode selection & preparation dialog that appears
+// immediately after entering the subject ID. The calibration workflow itself
+// remains in AcquisitionPage.
 class CalibrationPreparationDialog final : public QDialog {
 public:
   explicit CalibrationPreparationDialog(QWidget *parent = nullptr);
 
-  void setStartHandler(std::function<bool()> handler);
+  void setStartHandler(std::function<bool(CalibrationMode)> handler);
+  [[nodiscard]] CalibrationMode selectedMode() const noexcept;
+  void setSelectedMode(CalibrationMode mode);
   [[nodiscard]] bool animationReady() const;
   void warmUp();
   void showScreenCalibrationPhaseForTest();
@@ -34,8 +42,12 @@ private:
   void applyWindowChrome();
   void setAnimationRunning(bool running, bool resetTimeline = false);
   void showScreenCalibrationPhase();
+  void updateModePresentation();
 
-  std::function<bool()> startHandler_;
+  std::function<bool(CalibrationMode)> startHandler_;
+  CalibrationMode selectedMode_ = CalibrationMode::Screen;
+  QPushButton *screenModeButton_ = nullptr;
+  QPushButton *realWorldModeButton_ = nullptr;
   QQuickWidget *animation_ = nullptr;
   QLabel *instruction_ = nullptr;
   QPushButton *startButton_ = nullptr;

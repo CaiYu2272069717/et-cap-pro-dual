@@ -808,6 +808,52 @@ void testAutomaticHardwareKitSelection() {
   require(pickedLiteScene != nullptr && pickedLiteScene->vid == 0x10BB &&
               pickedLiteScene->pid == 0x2B08,
           "3-USB Lite automatic Scene matching must prefer exact 10BB:2B08 over external USB webcams");
+
+  // 3-USB Lite unit shipped with alternate 0EDC:2B10 scene camera + two 0C45:6366 eyes:
+  require(detect({v1Scene, liteEye1, liteEye2}, HardwareKit::Unknown, true) ==
+              HardwareKit::ThreeUsbLite,
+          "3-USB Lite with 0EDC:2B10 scene + two 0C45:6366 eyes must auto-select ThreeUsbLite");
+  require(detect({v1Eye, v1Scene, liteEye1, liteEye2}, HardwareKit::Unknown, true) ==
+              HardwareKit::ProV1,
+          "Pro V1 with its own 0EDC:2B10 scene and 0BDE:8076 eye must still take priority over Lite");
+  etcap::CameraDeviceInfo altLiteScene{"USB Camera", "", 0x0EDC, 0x2B10, 1, 2, "alt-lite-scene"};
+  altLiteScene.hardwareKit = HardwareKit::ProV1;
+  altLiteScene.mjpgProfiles.push_back(etcap::CameraStreamProfile{1920, 1080, 30, 30, false});
+  const etcap::CameraDeviceInfo *pickedAltLiteScene =
+      etcap::cameraDeviceForSpec({externalWebcam, altLiteScene}, liteSceneSpec);
+  require(pickedAltLiteScene != nullptr && pickedAltLiteScene->vid == 0x0EDC &&
+              pickedAltLiteScene->pid == 0x2B10,
+          "3-USB Lite automatic Scene matching must fall back to alternate 0EDC:2B10 scene module");
+
+  // Pinned DirectShow device path with matchIndex==1 (Left Eye default swapped) must still resolve:
+  CameraSpec pinnedLeftEye;
+  pinnedLeftEye.label = "Left Eye";
+  pinnedLeftEye.hardwareKit = HardwareKit::ThreeUsbLite;
+  pinnedLeftEye.vid = 0x0C45;
+  pinnedLeftEye.pid = 0x6366;
+  pinnedLeftEye.matchIndex = 1;
+  pinnedLeftEye.dshowDevicePath = liteEye2.dshowDevicePath;
+  const std::vector<etcap::CameraDeviceInfo> pinnedLiteEyes{liteEye1, liteEye2};
+  const etcap::CameraDeviceInfo *resolvedPinnedLeft =
+      etcap::cameraDeviceForSpec(pinnedLiteEyes, pinnedLeftEye);
+  require(resolvedPinnedLeft != nullptr &&
+              resolvedPinnedLeft->dshowDevicePath == liteEye2.dshowDevicePath,
+          "cameraDeviceForSpec must ignore matchIndex when dshowDevicePath is already pinned");
+
+  // Tier 3 capability fallback for future 3-USB Lite batches with different Scene or Eye VID/PIDs:
+  require(detect({laptopCam, liteEye1, liteEye2}, HardwareKit::Unknown, true) ==
+              HardwareKit::Unknown,
+          "built-in laptop webcam must NEVER be mistaken for 3-USB Lite scene camera");
+  require(detect({altBatchScene, liteEye1, liteEye2}, HardwareKit::Unknown, true) ==
+              HardwareKit::ThreeUsbLite,
+          "external 1080p MJPG scene camera paired with two Lite eyes must auto-select ThreeUsbLite");
+  etcap::CameraDeviceInfo altLiteEye1{"IR Eye A", "", 0x2233, 0x4455, 1, 20, "alt-lite-eye-1"};
+  altLiteEye1.mjpgProfiles = {{640, 480, 30, 30, false}, {320, 240, 120, 120, false}};
+  etcap::CameraDeviceInfo altLiteEye2{"IR Eye B", "", 0x2233, 0x4455, 1, 21, "alt-lite-eye-2"};
+  altLiteEye2.mjpgProfiles = {{640, 480, 30, 30, false}, {320, 240, 120, 120, false}};
+  require(detect({altBatchScene, altLiteEye1, altLiteEye2}, HardwareKit::Unknown, true) ==
+              HardwareKit::ThreeUsbLite,
+          "alternate-batch Lite eye modules with 640x480@30 + 320x240@120 MJPG must auto-select ThreeUsbLite");
 }
 
 void testNearEyePupilOverlayPenCompensatesForDownscale() {
