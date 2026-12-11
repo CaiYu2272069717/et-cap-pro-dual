@@ -725,26 +725,55 @@ void CameraCapture::runDirectShow() {
 #else
   int consecutiveFailures = 0;
   bool forceFreshEnumeration = false;
+  int boundVid = spec_.vid;
+  int boundPid = spec_.pid;
+  const bool hasPinnedPath = !spec_.dshowDevicePath.empty();
   while (running_.load()) {
     std::string devicePath = forceFreshEnumeration ? std::string{} : spec_.dshowDevicePath;
-    int effectiveVid = spec_.vid;
-    int effectivePid = spec_.pid;
+    int effectiveVid = boundVid != 0 ? boundVid : spec_.vid;
+    int effectivePid = boundPid != 0 ? boundPid : spec_.pid;
     const bool usedCachedPath = !devicePath.empty();
     if (devicePath.empty()) {
       const double enumStartSec = etcap::nowSteadySeconds();
       const auto devices = enumerateDirectShowCameraDevices();
       const double enumElapsedMs = (etcap::nowSteadySeconds() - enumStartSec) * 1000.0;
-      CameraSpec searchSpec = spec_;
-      if (forceFreshEnumeration) {
-        searchSpec.dshowDevicePath.clear();
-        searchSpec.bus = 0;
-        searchSpec.address = 0;
+      const etcap::CameraDeviceInfo *matched = nullptr;
+      if (hasPinnedPath) {
+        for (const auto &dev : devices) {
+          if (etcap::sameDirectShowDevicePath(dev.dshowDevicePath, spec_.dshowDevicePath)) {
+            matched = &dev;
+            break;
+          }
+        }
       }
-      const etcap::CameraDeviceInfo *matched = etcap::cameraDeviceForSpec(devices, searchSpec);
+      if (matched == nullptr) {
+        std::vector<etcap::CameraDeviceInfo> candidates;
+        if (forceFreshEnumeration && boundVid != 0 && boundPid != 0) {
+          for (const auto &dev : devices) {
+            if (dev.vid == boundVid && dev.pid == boundPid) {
+              candidates.push_back(dev);
+            }
+          }
+        }
+        const auto &pool = (forceFreshEnumeration && boundVid != 0 && boundPid != 0)
+                               ? candidates
+                               : devices;
+        CameraSpec searchSpec = spec_;
+        if (forceFreshEnumeration) {
+          searchSpec.dshowDevicePath.clear();
+          searchSpec.bus = 0;
+          searchSpec.address = 0;
+        }
+        matched = etcap::cameraDeviceForSpec(pool, searchSpec);
+      }
       if (matched != nullptr) {
         devicePath = matched->dshowDevicePath;
         effectiveVid = matched->vid;
         effectivePid = matched->pid;
+        if (boundVid == 0 && boundPid == 0 && matched->vid != 0 && matched->pid != 0) {
+          boundVid = matched->vid;
+          boundPid = matched->pid;
+        }
         qCInfo(kCameraLog).noquote()
             << QStringLiteral("[%1] Fresh enum matched %2:%3 \"%4\" in %5 ms (candidates=%6, forceFresh=%7, path=%8)")
                    .arg(QString::fromStdString(spec_.label))

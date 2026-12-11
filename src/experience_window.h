@@ -95,6 +95,17 @@ public:
   void openInfoForTest();
   [[nodiscard]] bool infoPanelOpenForTest() const;
   [[nodiscard]] QString softwareVersionForTest() const;
+  [[nodiscard]] QString softwareBuildSummaryForTest() const;
+  [[nodiscard]] QString connectedDeviceSummaryForTest() const;
+  [[nodiscard]] QString recordingOutputRootForTest() const;
+  [[nodiscard]] int eyePreviewScaleForTest() const;
+  void setEyePreviewScaleForTest(int percent);
+  void setRecordingOutputRootPersistentForTest(const QString &path);
+  void setPlaybackInterruptConfirmResultForTest(int result);
+  void setRecordingAnomalyForTest(std::uint64_t droppedFrames, const QString &writerError);
+  [[nodiscard]] bool calibrationRunningForTest() const;
+  void setCalibrationSessionDirForTest(const QString &path);
+  void startRecordingForTest();
   [[nodiscard]] int gazeTrailSampleCountForTest() const;
   [[nodiscard]] std::uint64_t gazeTrailGenerationForTest() const;
   [[nodiscard]] int gazeTrailDurationMsForTest() const;
@@ -245,7 +256,8 @@ private:
   [[nodiscard]] bool openRecordingImpl(
       const QString &path, bool showErrorDialog,
       std::function<void(bool, const QString &)> completion = {});
-  void enterPlaybackMode();
+  [[nodiscard]] bool confirmLeaveAcquisitionForPlayback(bool openingFile);
+  bool enterPlaybackMode();
   void leavePlaybackMode();
 
   QStackedWidget *modeStack_ = nullptr;
@@ -258,6 +270,9 @@ private:
   etcap::ApplicationLicenseStatus applicationLicenseStatus_;
   std::shared_ptr<etcap::ApplicationLicenseGuard> applicationLicenseGuard_;
   bool applicationLocked_ = false;
+  bool pendingLicenseLockAfterRecording_ = false;
+  etcap::ApplicationLicenseStatus pendingLicenseLockStatus_;
+  int playbackInterruptConfirmResultForTest_ = -1;
   QString lastPlaybackImportPathForTest_;
   bool interceptPlaybackImportForTest_ = false;
   bool interceptedPlaybackImportSucceedsForTest_ = true;

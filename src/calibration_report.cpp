@@ -24,6 +24,7 @@ enum class ReportMappingMode {
   Monocular,
   PupilLabsGeometry,
   CyclopeanQuadratic,
+  CxCy2UvQuadratic,
 };
 
 struct PlottedSample {
@@ -121,18 +122,22 @@ bool writeCalibrationMappingReport(
     return false;
   }
 
-  const bool geometryRequested = context.binocularModel != nullptr;
-  const bool cyclopeanRequested = context.cyclopeanModel != nullptr;
+  const bool cxCyRequested = context.cxCy2UvModel != nullptr && context.cxCy2UvModel->valid();
+  const bool geometryRequested = !cxCyRequested && context.binocularModel != nullptr;
+  const bool cyclopeanRequested = !cxCyRequested && context.cyclopeanModel != nullptr;
   const bool binocularContextRequested =
-      context.binocularSamples != nullptr || context.sceneIntrinsics != nullptr ||
-      geometryRequested || cyclopeanRequested;
+      !cxCyRequested &&
+      (context.binocularSamples != nullptr || context.sceneIntrinsics != nullptr ||
+       geometryRequested || cyclopeanRequested);
   if (geometryRequested && cyclopeanRequested) {
     setError(error, QStringLiteral("校准映射报告只能使用一个双目主映射模型"));
     return false;
   }
 
   ReportMappingMode mode = ReportMappingMode::Monocular;
-  if (binocularContextRequested) {
+  if (cxCyRequested) {
+    mode = ReportMappingMode::CxCy2UvQuadratic;
+  } else if (binocularContextRequested) {
     if (context.binocularSamples == nullptr || context.sceneIntrinsics == nullptr ||
         context.binocularSamples->size() != samples.size() ||
         !context.sceneIntrinsics->valid) {
@@ -151,16 +156,25 @@ bool writeCalibrationMappingReport(
   }
 
   const ModelReport *validationReport = nullptr;
-  if (mode == ReportMappingMode::Monocular) {
+  if (mode == ReportMappingMode::CxCy2UvQuadratic) {
+    validationReport = context.cxCy2UvModel->leftEye.valid
+                           ? &context.cxCy2UvModel->leftEye.validationReport
+                           : &context.cxCy2UvModel->rightEye.validationReport;
+  } else if (mode == ReportMappingMode::Monocular) {
     validationReport = reportForModel(activeModel, comparison);
   } else if (mode == ReportMappingMode::CyclopeanQuadratic) {
     validationReport = &context.cyclopeanModel->mapping.report;
   }
   const QSize sceneSize =
-      mode == ReportMappingMode::Monocular
-          ? sceneSizeForModel(activeModel, comparison)
-          : QSize(context.sceneIntrinsics->imageWidth,
-                  context.sceneIntrinsics->imageHeight);
+      mode == ReportMappingMode::CxCy2UvQuadratic
+          ? (context.sceneIntrinsics != nullptr && context.sceneIntrinsics->valid
+                 ? QSize(context.sceneIntrinsics->imageWidth, context.sceneIntrinsics->imageHeight)
+                 : QSize(context.cxCy2UvModel->leftEye.valid ? context.cxCy2UvModel->leftEye.imageWidth : 1920,
+                         context.cxCy2UvModel->leftEye.valid ? context.cxCy2UvModel->leftEye.imageHeight : 1080))
+          : (mode == ReportMappingMode::Monocular
+                 ? sceneSizeForModel(activeModel, comparison)
+                 : QSize(context.sceneIntrinsics->imageWidth,
+                         context.sceneIntrinsics->imageHeight));
   if ((mode == ReportMappingMode::Monocular &&
        (validationReport == nullptr || !validationReport->valid)) ||
       sceneSize.width() <= 0 || sceneSize.height() <= 0) {
@@ -188,6 +202,16 @@ bool writeCalibrationMappingReport(
       cv::Point2d pixel;
       predicted = projectBinocularGazeToScene(gaze, cameraMatrix, distortion, &pixel);
       prediction = QPointF(pixel.x, pixel.y);
+    } else if (mode == ReportMappingMode::CxCy2UvQuadratic) {
+      const bool hasLeft = sample.leftPupilValid ||
+                           (std::isfinite(sample.pupilCenterPx.x()) &&
+                            std::isfinite(sample.pupilCenterPx.y()) &&
+                            (sample.pupilCenterPx.x() != 0.0 || sample.pupilCenterPx.y() != 0.0));
+      const bool hasRight = context.cxCy2UvBinocular && sample.rightPupilValid;
+      predicted = context.cxCy2UvModel->predictLive(
+          hasLeft, sample.pupilCenterPx.x(), sample.pupilCenterPx.y(),
+          hasRight, sample.rightPupilCenterPx.x(), sample.rightPupilCenterPx.y(),
+          &prediction);
     } else if (mode == ReportMappingMode::CyclopeanQuadratic) {
       const BinocularCalibrationSample &binocularSample =
           (*context.binocularSamples)[index];
@@ -229,17 +253,21 @@ bool writeCalibrationMappingReport(
   const double fitP95Error = percentile95(fitErrors);
   const double fitMaxError = *std::max_element(fitErrors.begin(), fitErrors.end());
   const QString modelName =
-      mode == ReportMappingMode::PupilLabsGeometry
-          ? QStringLiteral("Pupil Labs 双目 3D")
-          : mode == ReportMappingMode::CyclopeanQuadratic
-                ? QStringLiteral("双目融合二次")
-                : modelDisplayName(activeModel);
+      mode == ReportMappingMode::CxCy2UvQuadratic
+          ? QStringLiteral("2D 瞳孔中心二次 (cxcy2uv)")
+          : mode == ReportMappingMode::PupilLabsGeometry
+                ? QStringLiteral("Pupil Labs 双目 3D")
+                : mode == ReportMappingMode::CyclopeanQuadratic
+                      ? QStringLiteral("双目融合二次")
+                      : modelDisplayName(activeModel);
   const QString modelId =
-      mode == ReportMappingMode::PupilLabsGeometry
-          ? QStringLiteral("pupil_labs_binocular_3d")
-          : mode == ReportMappingMode::CyclopeanQuadratic
-                ? QStringLiteral("cyclopean_quadratic")
-                : calibrationModelName(activeModel);
+      mode == ReportMappingMode::CxCy2UvQuadratic
+          ? QStringLiteral("cxcy2uv_quadratic")
+          : mode == ReportMappingMode::PupilLabsGeometry
+                ? QStringLiteral("pupil_labs_binocular_3d")
+                : mode == ReportMappingMode::CyclopeanQuadratic
+                      ? QStringLiteral("cyclopean_quadratic")
+                      : calibrationModelName(activeModel);
 
   QImage image(kCalibrationMappingReportWidth, kCalibrationMappingReportHeight,
                QImage::Format_ARGB32_Premultiplied);

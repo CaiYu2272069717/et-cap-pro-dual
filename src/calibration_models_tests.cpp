@@ -772,6 +772,88 @@ void testLiteCalibrationRequiresItsFixedRecordingMapping() {
           "a diagnostic geometry fit must not complete binocular Lite calibration");
 }
 
+
+void testCxCy2UvQuadraticModelAndJson() {
+  // Ground truth: u = 120 + 2.5*cx - 0.8*cy + 0.004*cx^2 - 0.002*cy^2 (no cx*cy term)
+  //               v = 80  - 0.6*cx + 1.9*cy - 0.001*cx^2 + 0.003*cy^2
+  const std::array<double, 5> trueU = {120.0, 2.5, -0.8, 0.004, -0.002};
+  const std::array<double, 5> trueV = {80.0, -0.6, 1.9, -0.001, 0.003};
+  auto evalTrue = [&](double cx, double cy) {
+    return QPointF(
+        trueU[0] + trueU[1] * cx + trueU[2] * cy + trueU[3] * cx * cx + trueU[4] * cy * cy,
+        trueV[0] + trueV[1] * cx + trueV[2] * cy + trueV[3] * cx * cx + trueV[4] * cy * cy);
+  };
+
+  // Fewer than 5 detected points must fail cleanly.
+  std::vector<etcap::CxCyCalibrationPoint> tooFew;
+  for (int i = 0; i < 4; ++i) {
+    const double cx = 200.0 + i * 40.0;
+    const double cy = 180.0 + i * 25.0;
+    const QPointF uv = evalTrue(cx, cy);
+    tooFew.push_back({i + 1, cx, cy, uv.x(), uv.y()});
+  }
+  const etcap::CxCy2UvQuadraticModel failModel = etcap::fitCxCy2UvQuadraticModel(tooFew);
+  require(!failModel.valid, "cxcy2uv_quadratic must reject fewer than 5 detected points");
+
+  // 9 distinct points should recover exact coefficients via OLS (SVD) with near-zero error.
+  std::vector<etcap::NinePointSample> samples;
+  const std::array<std::pair<double, double>, 9> grid = {{
+      {180.0, 150.0}, {320.0, 145.0}, {460.0, 155.0},
+      {175.0, 240.0}, {320.0, 240.0}, {465.0, 245.0},
+      {185.0, 330.0}, {325.0, 335.0}, {455.0, 325.0},
+  }};
+  for (int i = 0; i < 9; ++i) {
+    const double cx = grid[static_cast<std::size_t>(i)].first;
+    const double cy = grid[static_cast<std::size_t>(i)].second;
+    const QPointF uv = evalTrue(cx, cy);
+    etcap::NinePointSample s;
+    s.pointIndex = i + 1;
+    s.sampleIndex = 1;
+    s.targetPx = uv;
+    s.leftPupilValid = true;
+    s.pupilCenterPx = QPointF(cx, cy);
+    s.rightPupilValid = true;
+    s.rightPupilCenterPx = QPointF(cx + 12.0, cy - 8.0);
+    samples.push_back(s);
+  }
+  const etcap::BinocularCxCy2UvModel bino = etcap::fitBinocularCxCy2UvModel(samples, true);
+  require(bino.leftEye.valid && bino.rightEye.valid,
+          "cxcy2uv_quadratic must fit both eyes independently");
+  for (int k = 0; k < 5; ++k) {
+    require(std::abs(bino.leftEye.uCoefficients[static_cast<std::size_t>(k)] -
+                     trueU[static_cast<std::size_t>(k)]) < 1e-6,
+            "cxcy2uv_quadratic U coefficient mismatch");
+    require(std::abs(bino.leftEye.vCoefficients[static_cast<std::size_t>(k)] -
+                     trueV[static_cast<std::size_t>(k)]) < 1e-6,
+            "cxcy2uv_quadratic V coefficient mismatch");
+  }
+  QPointF pred;
+  require(bino.predictLive(true, 260.0, 210.0, true, 272.0, 202.0, &pred),
+          "binocular cxcy2uv live prediction must succeed");
+  const QPointF expected = evalTrue(260.0, 210.0);
+  require(std::hypot(pred.x() - expected.x(), pred.y() - expected.y()) < 1e-4,
+          "binocular cxcy2uv prediction must match ground truth");
+  // Single-eye fallback when right eye blinks
+  QPointF leftOnly;
+  require(bino.predictLive(true, 260.0, 210.0, false, 0.0, 0.0, &leftOnly),
+          "cxcy2uv must fall back cleanly to single valid eye");
+  require(std::hypot(leftOnly.x() - expected.x(), leftOnly.y() - expected.y()) < 1e-4,
+          "single-eye cxcy2uv fallback prediction mismatch");
+
+  QTemporaryDir tempDir;
+  QString err;
+  require(etcap::writeCxCy2UvMappingJson(
+              std::filesystem::path(tempDir.path().toStdWString()),
+              bino, true, 1920, 1080, &err),
+          "writeCxCy2UvMappingJson must succeed");
+  QFile jsonFile(tempDir.filePath(QStringLiteral("cxcy2uv_mapping.json")));
+  require(jsonFile.open(QIODevice::ReadOnly), "cxcy2uv_mapping.json must exist");
+  const QJsonObject obj = QJsonDocument::fromJson(jsonFile.readAll()).object();
+  require(obj.value(QStringLiteral("model")).toString() == QStringLiteral("cxcy2uv_quadratic") &&
+              obj.value(QStringLiteral("features")).toArray().size() == 5,
+          "cxcy2uv_mapping.json metadata mismatch");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -786,6 +868,7 @@ int main(int argc, char **argv) {
   testCalibrationSampleSetRequiresFiveUniqueSamplesAtEveryPoint();
   testScenePixelToUnitRayUsesUndistortedIntrinsics();
   testLiteCalibrationRequiresItsFixedRecordingMapping();
+  testCxCy2UvQuadraticModelAndJson();
   std::cout << "calibration model tests passed\n";
   return 0;
 }

@@ -14,7 +14,7 @@
 [Setup]
 AppId={{3B9E7A42-9C14-4F82-B81D-7E3A54C91F02}
 AppName=XDCLAB Eye Tracking Pro
-AppVersion=1.0.20261209
+AppVersion=1.0.20261211
 AppPublisher=XDCLAB / ZJU Eye Tracking
 DefaultDirName={autopf}\XDCLAB Eye Tracking Pro
 DefaultGroupName=XDCLAB Eye Tracking Pro

@@ -12,10 +12,18 @@
 #include <vector>
 
 int main(int argc, char **argv) {
-  const std::filesystem::path model = argc > 1 ? std::filesystem::path(argv[1])
-                                                : std::filesystem::path("assets/xdc_pro_lraspp.onnx");
+  bool allowCpu = false;
+  for (int i = 1; i < argc; ++i) {
+    if (std::string(argv[i]) == "--allow-cpu") {
+      allowCpu = true;
+    }
+  }
+  const std::filesystem::path model =
+      (argc > 1 && std::string(argv[1]) != "--allow-cpu")
+          ? std::filesystem::path(argv[1])
+          : std::filesystem::path("assets/xdc_pro_lraspp.onnx");
   int iterations = 20;
-  if (argc > 2) {
+  if (argc > 2 && std::string(argv[2]) != "--allow-cpu") {
     try {
       iterations = std::clamp(std::stoi(argv[2]), 1, 1000);
     } catch (...) {
@@ -31,7 +39,7 @@ int main(int argc, char **argv) {
     return 1;
   }
   std::cout << "Backend: " << session.backendName() << '\n';
-  if (!session.usingGpu()) {
+  if (!session.usingGpu() && !allowCpu) {
     std::cerr << "GPU validation failed: the active backend is not DirectML.\n";
     return 1;
   }

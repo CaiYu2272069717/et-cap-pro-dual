@@ -251,7 +251,7 @@ Write-Bat (Join-Path $OutputDir "环境自检.bat") @(
   'if errorlevel 1 (',
   '  echo   [WARN] DirectML GPU unavailable; testing CPU fallback...',
   '  set "ETCAP_ONNX_BACKEND=cpu"',
-  '  "%APP_DIR%\onnx_gpu_smoke.exe" "assets\xdc_pro_lraspp.onnx" 5',
+  '  "%APP_DIR%\onnx_gpu_smoke.exe" "assets\xdc_pro_lraspp.onnx" 5 --allow-cpu',
   ')',
   'echo.',
   'echo [3/3] Checking connected UVC cameras...',

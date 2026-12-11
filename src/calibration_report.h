@@ -14,6 +14,8 @@ struct CalibrationMappingReportContext {
   const std::vector<BinocularCalibrationSample> *binocularSamples = nullptr;
   const BinocularGazeModel *binocularModel = nullptr;
   const CyclopeanQuadraticModel *cyclopeanModel = nullptr;
+  const BinocularCxCy2UvModel *cxCy2UvModel = nullptr;
+  bool cxCy2UvBinocular = false;
   const SceneCameraIntrinsics *sceneIntrinsics = nullptr;
 };
 

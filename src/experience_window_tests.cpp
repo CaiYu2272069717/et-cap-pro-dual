@@ -8,6 +8,8 @@
 #include "near_eye_preview_processor.h"
 #include "pupil_labs_binocular_pipeline.h"
 #include "recording_playback_data.h"
+#include "recording_session_path.h"
+#include "session_completion_dialog.h"
 
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QFile>
@@ -1391,8 +1393,13 @@ int main(int argc, char **argv) {
     return 29;
   }
   if (!window.deviceActionVisibleForTest() || window.infoModelSelectionVisibleForTest() ||
-      window.infoPanelTopForTest() != 480 || window.infoPanelHeightForTest() != 210) {
+      window.infoPanelTopForTest() != 428 || window.infoPanelHeightForTest() != 262) {
     return 36;
+  }
+  if (!window.softwareBuildSummaryForTest().contains(QStringLiteral("版本：")) ||
+      !window.softwareBuildSummaryForTest().contains(QStringLiteral("构建：")) ||
+      !window.connectedDeviceSummaryForTest().startsWith(QStringLiteral("设备："))) {
+    return 334;
   }
   const QRectF infoFeedbackRect = window.infoFeedbackButtonRectForTest();
   if (infoFeedbackRect.top() < window.infoPanelTopForTest() ||
@@ -1435,12 +1442,12 @@ int main(int argc, char **argv) {
   if (!window.devicePanelOpenForTest()) {
     return 37;
   }
-  if (window.devicePanelHeightForTest() != 214 ||
+  if (window.devicePanelHeightForTest() != 253 ||
       window.devicePanelTitleForTest() != QStringLiteral("相机设置") ||
       window.sceneStatusTextVisibleForTest()) {
     return 235;
   }
-  if (window.devicePanelSeparatorCountForTest() != 3 ||
+  if (window.devicePanelSeparatorCountForTest() != 4 ||
       std::abs(window.devicePanelSeparatorWidthForTest() - 1.0) > 1e-9) {
     return 285;
   }
@@ -1866,6 +1873,197 @@ int main(int argc, char **argv) {
         !etcap::nativeRecoveryFramesCoverTargets(targets, {{scene.toLower()}, {videoInterface, eye}}) ||
         etcap::nativeRecoveryFramesCoverTargets({}, {{scene}, {eye}})) {
       return 333;
+    }
+  }
+  // Acceptance regression tests: R1/R2 incomplete dialog, R3/R4 playback confirm guard,
+  // R8 live recording anomaly banner, D3 cancel calibration cleanup, I1 full settings persistence,
+  // and deferred license lock during active recording.
+  {
+    // R1 & R2: Incomplete recording completion dialog renders warning banner and title.
+    etcap::RecordingCompletionSummary incompleteSummary;
+    incompleteSummary.durationMs = 15200;
+    incompleteSummary.channels = {{QStringLiteral("前视相机"), 420}, {QStringLiteral("右近眼相机"), 3360}};
+    incompleteSummary.savedPath = QStringLiteral("C:\\temp\\Pro_test");
+    incompleteSummary.folderPath = QStringLiteral("C:\\temp\\Pro_test");
+    incompleteSummary.incomplete = true;
+    incompleteSummary.warningSummary = QStringLiteral("录像未完整保存：录制期间相机断开（断流 1 次，缺失约 3.2 秒：00:05-00:08），建议重录。");
+    QDialog *incDialog = etcap::createRecordingCompletionDialog(nullptr, incompleteSummary);
+    const auto *warnLbl = incDialog->findChild<QLabel *>(QStringLiteral("recordingIncompleteWarning"));
+    const bool hasIncompleteTitle = incDialog->windowTitle().contains(QStringLiteral("未完整保存"));
+    if (!hasIncompleteTitle || warnLbl == nullptr ||
+        !warnLbl->text().contains(QStringLiteral("断流 1 次"))) {
+      incDialog->deleteLater();
+      return 335;
+    }
+    incDialog->deleteLater();
+    app.processEvents();
+  }
+  {
+    // R3 & R8: Recording playback confirmation guard + live anomaly banner visibility.
+    QTemporaryDir guardSettingsDir;
+    const QString guardIni = guardSettingsDir.filePath(QStringLiteral("guard.ini"));
+    ExperienceWindow guardWindow(true, nullptr, guardIni, {}, windowTestLicenseExpiryUtc().addDays(-10),
+                                 windowTestLicenseGuard(guardSettingsDir.filePath(QStringLiteral("clock.json"))));
+    guardWindow.show();
+    processFor(80);
+    guardWindow.installCalibrationModelsForTest();
+    guardWindow.startRecordingForTest();
+    if (!guardWindow.recordingForTest()) {
+      return 336;
+    }
+    // R8: live dropped frames and write errors must appear in visible status notification bar.
+    guardWindow.setRecordingAnomalyForTest(7, {});
+    if (!guardWindow.statusNotificationTextForTest().contains(QStringLiteral("已丢失 7 帧"))) {
+      return 337;
+    }
+    guardWindow.setRecordingAnomalyForTest(0, QStringLiteral("disk full"));
+    if (!guardWindow.statusNotificationTextForTest().contains(QStringLiteral("录像写入异常"))) {
+      return 338;
+    }
+    guardWindow.setRecordingAnomalyForTest(0, {});
+
+    // R3: Rejecting playback switch keeps recording running on acquisition page.
+    guardWindow.setPlaybackInterruptConfirmResultForTest(0);
+    if (guardWindow.dropPlaybackPathForTest(QStringLiteral("C:/fake/sample.xdc")) ||
+        !guardWindow.recordingForTest() ||
+        guardWindow.currentPageNameForTest() != QStringLiteral("acquisition")) {
+      return 339;
+    }
+    guardWindow.clickAcquisitionAtForTest(QPointF(1119, 360));
+    app.processEvents();
+    if (!guardWindow.recordingForTest() ||
+        guardWindow.currentPageNameForTest() != QStringLiteral("acquisition")) {
+      return 340;
+    }
+
+    // Deferred license lock while recording: must warn without interrupting active recording,
+    // then lock cleanly after recording stops.
+    guardWindow.refreshApplicationLicenseForTest(windowTestLicenseExpiryUtc());
+    if (guardWindow.applicationLockedForTest() || !guardWindow.recordingForTest() ||
+        !guardWindow.applicationLicenseWarningTextForTest().contains(QStringLiteral("当前录制完成后将自动锁定"))) {
+      return 341;
+    }
+    guardWindow.clickAcquisitionAtForTest(QPointF(1119, 37));
+    processFor(80);
+    if (guardWindow.recordingForTest() || !guardWindow.applicationLockedForTest()) {
+      return 342;
+    }
+  }
+  {
+    // R4 & D3: Calibration playback confirmation guard + partial directory cleanup on cancel.
+    QTemporaryDir calTempDir;
+    const QString calIni = calTempDir.filePath(QStringLiteral("cal.ini"));
+    const QString partialDir = calTempDir.filePath(QStringLiteral("partial_cal_session"));
+    if (!QDir().mkpath(partialDir)) {
+      return 343;
+    }
+    QFile marker(QDir(partialDir).filePath(QStringLiteral("Scene.mjpeg")));
+    if (!marker.open(QIODevice::WriteOnly)) {
+      return 343;
+    }
+    marker.write("MJPG");
+    marker.close();
+
+    ExperienceWindow calWindow(true, nullptr, calIni, {}, windowTestLicenseExpiryUtc().addDays(-10),
+                               windowTestLicenseGuard(calTempDir.filePath(QStringLiteral("clock.json"))));
+    calWindow.show();
+    processFor(80);
+    calWindow.suppressSubjectIdPromptForTest(true);
+    calWindow.setSubjectIdForTest(QStringLiteral("01"));
+    calWindow.startCalibrationFromPreparationForTest();
+    processFor(80);
+    if (!calWindow.calibrationRunningForTest()) {
+      return 344;
+    }
+    calWindow.setCalibrationSessionDirForTest(partialDir);
+    calWindow.setPlaybackInterruptConfirmResultForTest(0);
+    if (calWindow.dropPlaybackPathForTest(QStringLiteral("C:/fake/sample.xdc")) ||
+        !calWindow.calibrationRunningForTest() ||
+        calWindow.currentPageNameForTest() != QStringLiteral("acquisition")) {
+      return 345;
+    }
+    // D3: cancelling calibration removes partial directory.
+    calWindow.cancelCalibrationForTest();
+    if (calWindow.calibrationRunningForTest() || QDir(partialDir).exists()) {
+      return 346;
+    }
+  }
+  {
+    // I1: Full settings persistence across window restarts.
+    QTemporaryDir persistDir;
+    const QString persistIni = persistDir.filePath(QStringLiteral("persist.ini"));
+    const QString customSaveDir = persistDir.filePath(QStringLiteral("自定义 保存目录"));
+    {
+      ExperienceWindow w1(true, nullptr, persistIni, {}, windowTestLicenseExpiryUtc().addDays(-10),
+                          windowTestLicenseGuard(persistDir.filePath(QStringLiteral("clock1.json"))));
+      w1.setDisplaySettingForTest(0, false); // showGaze
+      w1.setDisplaySettingForTest(1, true);  // showEyePreview
+      w1.setDisplaySettingForTest(2, false); // showEyeOverlay
+      w1.setDisplaySettingForTest(3, true);  // rawRecordingAllowed
+      w1.setEyePreviewScaleForTest(135);
+      w1.setOverlayOpacityForTest(42);
+      w1.setRecordingOutputRootPersistentForTest(customSaveDir);
+    }
+    {
+      ExperienceWindow w2(true, nullptr, persistIni, {}, windowTestLicenseExpiryUtc().addDays(-10),
+                          windowTestLicenseGuard(persistDir.filePath(QStringLiteral("clock2.json"))));
+      if (w2.displaySettingForTest(0) != false ||
+          w2.displaySettingForTest(1) != true ||
+          w2.displaySettingForTest(2) != false ||
+          w2.displaySettingForTest(3) != true ||
+          w2.eyePreviewScaleForTest() != 135 ||
+          w2.overlayOpacityForTest() != 42 ||
+          QDir::fromNativeSeparators(w2.recordingOutputRootForTest()) !=
+              QDir::fromNativeSeparators(customSaveDir)) {
+        return 347;
+      }
+    }
+  }
+  {
+    // Bug #1 (D1): Subject ID strict validation rejects +, ., -, /, *, spaces without silent stripping.
+    QString cleaned;
+    QString err;
+    if (!etcap::validateSubjectIdInput(QStringLiteral("001"), &cleaned, &err) || cleaned != QStringLiteral("001") ||
+        !etcap::validateSubjectIdInput(QStringLiteral("S01_A"), &cleaned, &err) || cleaned != QStringLiteral("S01_A")) {
+      return 348;
+    }
+    for (const QString &bad : {QStringLiteral(""), QStringLiteral("   "), QStringLiteral("2+2"),
+                               QStringLiteral("2.2"), QStringLiteral("1/1"), QStringLiteral("S-01"),
+                               QStringLiteral("a*b"), QStringLiteral("sub 01")}) {
+      if (etcap::validateSubjectIdInput(bad, &cleaned, &err) || err.isEmpty()) {
+        return 349;
+      }
+    }
+  }
+  {
+    // Bug #2 (B3/R1): When Pro scene is unplugged while Lite is connected, Pro scene matcher
+    // must NEVER steal Lite's 10BB:2B08 front camera; and vice versa.
+    etcap::CameraDeviceInfo proEye;
+    proEye.vid = 0x0BDE; proEye.pid = 0x8076; proEye.product = "USB Camera";
+    proEye.dshowDevicePath = "pro-eye";
+    proEye.mjpgProfiles = {{640, 480, 24, 240, true}};
+    etcap::CameraDeviceInfo liteScene;
+    liteScene.vid = 0x10BB; liteScene.pid = 0x2B08; liteScene.product = "USB HDR Camera";
+    liteScene.dshowDevicePath = "lite-scene";
+    liteScene.mjpgProfiles = {{1920, 1080, 30, 30, false}};
+    etcap::CameraDeviceInfo liteEye1;
+    liteEye1.vid = 0x0C45; liteEye1.pid = 0x6366; liteEye1.product = "USB Camera";
+    liteEye1.dshowDevicePath = "lite-eye-1";
+    liteEye1.mjpgProfiles = {{640, 480, 30, 30, false}, {320, 240, 120, 120, false}};
+    etcap::CameraDeviceInfo liteEye2 = liteEye1;
+    liteEye2.dshowDevicePath = "lite-eye-2";
+    const std::vector<etcap::CameraDeviceInfo> proSceneUnplugged = {proEye, liteScene, liteEye1, liteEye2};
+    if (etcap::selectBestProV1SceneDevice(proSceneUnplugged) != nullptr) {
+      return 350;
+    }
+
+    etcap::CameraDeviceInfo proScene;
+    proScene.vid = 0x0EDC; proScene.pid = 0x2B10; proScene.product = "USB Camera";
+    proScene.dshowDevicePath = "pro-scene";
+    proScene.mjpgProfiles = {{1920, 1080, 30, 30, false}};
+    const std::vector<etcap::CameraDeviceInfo> liteSceneUnplugged = {proEye, proScene, liteEye1, liteEye2};
+    if (etcap::selectBestLiteSceneDevice(liteSceneUnplugged) != nullptr) {
+      return 351;
     }
   }
   return 0;

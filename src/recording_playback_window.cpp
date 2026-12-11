@@ -545,16 +545,6 @@ void drawNearEyeOverlays(QPainter &painter, const PlaybackTrackingSample &tracki
   }
   if (tracking.pupilDetected) {
     const QColor pupilColor(kNearEyePupilOverlayColorHex);
-    const QRect &roi = tracking.pupilRoi;
-    if (roi.width() > 0 && roi.height() > 0) {
-      const QPointF topLeft = mapNearEyeSourcePoint(sourceRect, imageRect, roi.topLeft());
-      const QPointF bottomRight = mapNearEyeSourcePoint(sourceRect, imageRect, roi.bottomRight());
-      painter.save();
-      painter.setPen(QPen(pupilColor, kNearEyePupilRoiPenWidth));
-      painter.setBrush(Qt::NoBrush);
-      painter.drawRect(QRectF(topLeft, bottomRight).normalized());
-      painter.restore();
-    }
     drawNearEyeSourceEllipse(painter, sourceRect, imageRect, tracking.pupilValid,
                              tracking.pupilEllipse.cxPx, tracking.pupilEllipse.cyPx,
                              tracking.pupilEllipse.majorRadiusPx, tracking.pupilEllipse.minorRadiusPx,
@@ -562,30 +552,7 @@ void drawNearEyeOverlays(QPainter &painter, const PlaybackTrackingSample &tracki
                              nearEyePupilOverlayPen(pupilColor, sourceRect, imageRect));
   }
 
-  if (!tracking.eyeModelValid) {
-    return;
-  }
-  painter.save();
-  clipNearEyeOverlayToPreview(painter, imageRect);
-  drawNearEyeSourceEllipse(painter, sourceRect, imageRect, tracking.projectedSphere.valid,
-                           tracking.projectedSphere.cxPx, tracking.projectedSphere.cyPx,
-                           tracking.projectedSphere.majorRadiusPx,
-                           tracking.projectedSphere.minorRadiusPx,
-                           tracking.projectedSphere.thetaRadians, QPen(QColor("#18c7ff"), 1.5));
-  drawNearEyeSourceEllipse(painter, sourceRect, imageRect, tracking.projectedEllipse.valid,
-                           tracking.projectedEllipse.cxPx, tracking.projectedEllipse.cyPx,
-                           tracking.projectedEllipse.majorRadiusPx,
-                           tracking.projectedEllipse.minorRadiusPx,
-                           tracking.projectedEllipse.thetaRadians, QPen(QColor("#ffcc44"), 1.5));
-
-  if (tracking.projectedSphere.valid) {
-    const QPointF center = mapNearEyeSourcePoint(
-        sourceRect, imageRect, QPointF(tracking.projectedSphere.cxPx, tracking.projectedSphere.cyPx));
-    drawFilledMarkerPreservingPainterState(painter, center, 2.5, QColor("#101010"),
-                                           QColor("#18c7ff"), 2);
-  }
-
-  painter.restore();
+  // 2D pupil ellipse contour only (no 3D eyeball sphere circle overlay).
 }
 
 } // namespace

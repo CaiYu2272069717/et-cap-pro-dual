@@ -209,11 +209,18 @@ constexpr int kApplicationLicensePollIntervalMs = 1000;
 constexpr int kEyePreviewScaleMinPercent = 60;
 constexpr int kEyePreviewScaleMaxPercent = 150;
 constexpr qreal kDevicePanelSeparatorWidth = 1.0;
-constexpr std::array<int, 3> kDevicePanelSeparatorOffsets = {91, 130, 169};
+constexpr std::array<int, 4> kDevicePanelSeparatorOffsets = {91, 130, 169, 208};
 constexpr auto kSettingsOrganization = "XDCLAB";
 constexpr auto kSettingsApplication = "CAP";
 constexpr auto kDeveloperModeSetting = "developer/mode";
 constexpr auto kGazeColorSetting = "display/gazeColor";
+constexpr auto kShowGazeSetting = "display/showGaze";
+constexpr auto kShowEyePreviewSetting = "display/showEyePreview";
+constexpr auto kShowEyeOverlaySetting = "display/showEyeOverlay";
+constexpr auto kRawRecordingAllowedSetting = "recording/rawRecordingAllowed";
+constexpr auto kEyePreviewScaleSetting = "display/eyePreviewScalePercent";
+constexpr auto kOverlayOpacitySetting = "display/overlayOpacity";
+constexpr auto kOutputRootSetting = "recording/outputRoot";
 constexpr std::array<QRgb, 5> kGazeColorPresets = {
     0xFFF5F8FFu, // Soft White (default)
     0xFFD4E137u, // Warm Lime Yellow
@@ -576,6 +583,18 @@ QString softwareInformationText() {
   return QStringLiteral("XDCLAB Eye Tracking Pro 特供版");
 }
 
+QString softwareBuildSummaryText() {
+  return QStringLiteral("版本：v1.0.20261211 · 构建：%1 %2")
+      .arg(QString::fromLatin1(__DATE__), QString::fromLatin1(__TIME__));
+}
+
+QString formatRecordingOffsetMmSs(qint64 ms) {
+  const qint64 sec = qMax<qint64>(0, ms) / 1000;
+  return QStringLiteral("%1:%2")
+      .arg(sec / 60, 2, 10, QLatin1Char('0'))
+      .arg(sec % 60, 2, 10, QLatin1Char('0'));
+}
+
 class CanvasPage : public QWidget {
 public:
   explicit CanvasPage(QWidget *parent = nullptr) : QWidget(parent) {
@@ -695,7 +714,7 @@ QRectF bannerRestoreDriverButtonRect() {
 }
 
 QRectF infoFeedbackButtonRect(int panelTop) {
-  return QRectF(819, panelTop + 162, 240, 32);
+  return QRectF(819, panelTop + 208, 240, 32);
 }
 
 QRectF diagnosticsRect() {
@@ -813,7 +832,7 @@ int panelTop(Panel panel) {
   switch (panel) {
   case Panel::Settings: return 135;
   case Panel::Device: return 193;
-  case Panel::Info: return 480;
+  case Panel::Info: return 428;
   default: return 0;
   }
 }
@@ -821,8 +840,8 @@ int panelTop(Panel panel) {
 int panelHeight(Panel panel) {
   switch (panel) {
   case Panel::Settings: return 417;
-  case Panel::Device: return 214;
-  case Panel::Info: return 210;
+  case Panel::Device: return 253;
+  case Panel::Info: return 262;
   default: return 0;
   }
 }
@@ -1635,6 +1654,76 @@ public:
 
   void setPlaybackRequestedHandler(std::function<void()> handler) {
     playbackRequestedHandler_ = std::move(handler);
+  }
+
+  void setRecordingStoppedHandler(std::function<void()> handler) {
+    recordingStoppedHandler_ = std::move(handler);
+  }
+
+  [[nodiscard]] bool isRecordingActive() const noexcept {
+    return recording_;
+  }
+
+  [[nodiscard]] bool isCalibrationActive() const noexcept {
+    return calibrationRunning();
+  }
+
+  [[nodiscard]] QString connectedDeviceSummaryText() const {
+    const bool sceneLive = sceneSnapshot_.hasFrame;
+    const bool eyeLive = eyeSnapshot_.hasFrame;
+    const bool rightLive = binocularMode_ && rightEyeSnapshot_.hasFrame;
+    if (demoMode_) {
+      return QStringLiteral("设备：演示模式");
+    }
+    if (!sceneLive && !eyeLive && !rightLive) {
+      return QStringLiteral("设备：未连接");
+    }
+    if (activeHardwareKit_ == etcap::HardwareKit::ProV1) {
+      return QStringLiteral("设备：Pro（前视 %1 · 右眼 %2 FPS）")
+          .arg(sceneLive ? QString::number(qRound(sceneSnapshot_.fps)) : QStringLiteral("-"))
+          .arg(eyeLive ? QString::number(qRound(eyeSnapshot_.fps)) : QStringLiteral("-"));
+    }
+    if (activeHardwareKit_ == etcap::HardwareKit::ThreeUsbLite) {
+      return QStringLiteral("设备：3-USB Lite（%1 %2 FPS）")
+          .arg(binocularMode_ ? QStringLiteral("双目") : QStringLiteral("单目"))
+          .arg(liteHighFps_ ? 120 : 30);
+    }
+    return QStringLiteral("设备：自定义相机");
+  }
+
+  void setRecordingAnomalyForTest(std::uint64_t droppedFrames, const QString &writerError) {
+    droppedFramesForTest_ = droppedFrames;
+    analysisWriterError_ = writerError;
+    analysisWriterFailed_ = !writerError.isEmpty();
+    refreshStatus();
+    update();
+  }
+
+  void setCalibrationSessionDirForTest(const QString &path) {
+    calibrationSessionDir_ = std::filesystem::path(path.toStdWString());
+  }
+
+  void startRecordingForTest() {
+    (void)startRecording();
+    refreshStatus();
+    update();
+  }
+
+  [[nodiscard]] int eyePreviewScaleForTest() const {
+    return eyePreviewScalePercent_;
+  }
+
+  void setEyePreviewScaleForTest(int percent) {
+    setEyePreviewScale(percent);
+    refreshStatus();
+    update();
+  }
+
+  void setRecordingOutputRootPersistentForTest(const QString &path) {
+    outputRoot_ = QDir::toNativeSeparators(path);
+    if (!settingsPersistenceDisabledForTest_) {
+      applicationSettings()->setValue(QString::fromLatin1(kOutputRootSetting), outputRoot_);
+    }
   }
 
   void setApplicationLicenseStatus(const etcap::ApplicationLicenseStatus &status) {
@@ -3336,6 +3425,22 @@ private:
         settings->value(QString::fromLatin1(kGazeColorSetting)).toString());
     gazeColor_ = savedGazeColor.isValid() ? savedGazeColor
                                           : etcap::defaultOrganicGazeColor();
+    showGaze_ = settings->value(QString::fromLatin1(kShowGazeSetting), true).toBool();
+    showEyePreview_ = settings->value(QString::fromLatin1(kShowEyePreviewSetting), true).toBool();
+    showEyeOverlay_ = showEyePreview_ &&
+        settings->value(QString::fromLatin1(kShowEyeOverlaySetting), true).toBool();
+    rawRecordingAllowed_ =
+        settings->value(QString::fromLatin1(kRawRecordingAllowedSetting), false).toBool();
+    eyePreviewScalePercent_ = std::clamp(
+        settings->value(QString::fromLatin1(kEyePreviewScaleSetting), 100).toInt(),
+        kEyePreviewScaleMinPercent, kEyePreviewScaleMaxPercent);
+    overlayOpacity_ = std::clamp(
+        settings->value(QString::fromLatin1(kOverlayOpacitySetting), 85).toInt(), 10, 100);
+    const QString savedOutputRoot =
+        settings->value(QString::fromLatin1(kOutputRootSetting)).toString().trimmed();
+    if (!savedOutputRoot.isEmpty()) {
+      outputRoot_ = QDir::toNativeSeparators(savedOutputRoot);
+    }
     preferredBinocularMode_ =
         settings->value(QString::fromLatin1(kBinocularModeSetting), kDefaultBinocularMode).toBool();
     binocularMode_ = activeHardwareKit_ != etcap::HardwareKit::ProV1 && preferredBinocularMode_;
@@ -4795,36 +4900,46 @@ private:
         });
       }
     }
-    if (role == CameraRole::Scene) {
-      menu->addSeparator();
-      QMenu *kitMenu = menu->addMenu(QStringLiteral("切换硬件套件 / 帧率档位"));
-      QAction *autoKit = kitMenu->addAction(QStringLiteral("自动识别（Pro > 3-USB Lite）"));
-      autoKit->setCheckable(true);
-      autoKit->setChecked(!hardwareKitPinnedByUser_);
-      connect(autoKit, &QAction::triggered, this, [this] {
-        selectHardwareKit(etcap::HardwareKit::Unknown, false);
-      });
-      QAction *proV1 = kitMenu->addAction(QStringLiteral("Pro（单右眼 240fps）"));
-      proV1->setCheckable(true);
-      proV1->setChecked(hardwareKitPinnedByUser_ && activeHardwareKit_ == etcap::HardwareKit::ProV1);
-      connect(proV1, &QAction::triggered, this, [this] {
-        selectHardwareKit(etcap::HardwareKit::ProV1, false);
-      });
-      QAction *lite30 = kitMenu->addAction(QStringLiteral("3-USB Lite（640×480 @ 30fps）"));
-      lite30->setCheckable(true);
-      lite30->setChecked(hardwareKitPinnedByUser_ &&
-                         activeHardwareKit_ == etcap::HardwareKit::ThreeUsbLite && !liteHighFps_);
-      connect(lite30, &QAction::triggered, this, [this] {
-        selectHardwareKit(etcap::HardwareKit::ThreeUsbLite, false);
-      });
-      QAction *lite120 = kitMenu->addAction(QStringLiteral("3-USB Lite（320×240 @ 120fps）"));
-      lite120->setCheckable(true);
-      lite120->setChecked(hardwareKitPinnedByUser_ &&
-                          activeHardwareKit_ == etcap::HardwareKit::ThreeUsbLite && liteHighFps_);
-      connect(lite120, &QAction::triggered, this, [this] {
-        selectHardwareKit(etcap::HardwareKit::ThreeUsbLite, true);
-      });
+    menu->popup(QCursor::pos());
+  }
+
+  void showHardwareKitSelectionMenu() {
+    if (cameraConfigurationLocked()) {
+      actionFeedback_ = QStringLiteral("请先停止录制或校准，再切换硬件套件");
+      update();
+      return;
     }
+    auto *menu = new QMenu(this);
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    menu->setStyleSheet(QStringLiteral(
+        "QMenu{background:#171719;color:#ededee;border:1px solid #3b3b3f;padding:4px;}"
+        "QMenu::item{padding:7px 24px 7px 10px;}QMenu::item:selected{background:#ee2631;}"));
+    QAction *autoKit = menu->addAction(QStringLiteral("自动识别（Pro > 3-USB Lite）"));
+    autoKit->setCheckable(true);
+    autoKit->setChecked(!hardwareKitPinnedByUser_);
+    connect(autoKit, &QAction::triggered, this, [this] {
+      selectHardwareKit(etcap::HardwareKit::Unknown, false);
+    });
+    QAction *proV1 = menu->addAction(QStringLiteral("Pro（单右眼 240fps）"));
+    proV1->setCheckable(true);
+    proV1->setChecked(hardwareKitPinnedByUser_ && activeHardwareKit_ == etcap::HardwareKit::ProV1);
+    connect(proV1, &QAction::triggered, this, [this] {
+      selectHardwareKit(etcap::HardwareKit::ProV1, false);
+    });
+    QAction *lite30 = menu->addAction(QStringLiteral("3-USB Lite（640×480 @ 30fps）"));
+    lite30->setCheckable(true);
+    lite30->setChecked(hardwareKitPinnedByUser_ &&
+                       activeHardwareKit_ == etcap::HardwareKit::ThreeUsbLite && !liteHighFps_);
+    connect(lite30, &QAction::triggered, this, [this] {
+      selectHardwareKit(etcap::HardwareKit::ThreeUsbLite, false);
+    });
+    QAction *lite120 = menu->addAction(QStringLiteral("3-USB Lite（320×240 @ 120fps）"));
+    lite120->setCheckable(true);
+    lite120->setChecked(hardwareKitPinnedByUser_ &&
+                        activeHardwareKit_ == etcap::HardwareKit::ThreeUsbLite && liteHighFps_);
+    connect(lite120, &QAction::triggered, this, [this] {
+      selectHardwareKit(etcap::HardwareKit::ThreeUsbLite, true);
+    });
     menu->popup(QCursor::pos());
   }
 
@@ -5633,6 +5748,26 @@ private:
     mappedGazeStatus_.clear();
     mappedGazeSource_ = QStringLiteral("none");
     cyclopeanQuadraticPrediction_ = etcap::CyclopeanQuadraticLivePrediction{};
+    if (cxCy2UvModel_.valid()) {
+      const bool leftDetected = nearEyeResult_.pupilDetected && nearEyeResult_.pupil.valid;
+      const bool rightDetected =
+          binocularMode_ && rightNearEyeResult_.pupilDetected && rightNearEyeResult_.pupil.valid;
+      QPointF point;
+      if (cxCy2UvModel_.predictLive(
+              leftDetected, nearEyeResult_.pupil.cx, nearEyeResult_.pupil.cy,
+              rightDetected, rightNearEyeResult_.pupil.cx, rightNearEyeResult_.pupil.cy,
+              &point)) {
+        mappedGazePoint_ = point;
+        mappedGazeValid_ = true;
+        mappedGazeSource_ = QStringLiteral("cxcy2uv_quadratic");
+        mappedGazeStatus_ = QStringLiteral("2D二次 gaze：%1, %2")
+                                .arg(point.x(), 0, 'f', 0)
+                                .arg(point.y(), 0, 'f', 0);
+      } else {
+        mappedGazeStatus_ = QStringLiteral("2D二次：等待有效瞳孔检测");
+      }
+      return;
+    }
     if (binocularMode_ &&
         binocularMappingMethod_ == BinocularMappingMethod::CyclopeanQuadratic) {
       const bool anyModelValid =
@@ -5788,7 +5923,8 @@ private:
         !(recordingAnalysisStartSteadySeconds_ > 0.0 &&
           nearEyeResult_.frame.steadySeconds <= recordingAnalysisStartSteadySeconds_)) {
       etcap::MappedGazeSample gaze;
-      gaze.active = activeCalibrationModel_ != etcap::CalibrationModel::None ||
+      gaze.active = cxCy2UvModel_.valid() ||
+                    activeCalibrationModel_ != etcap::CalibrationModel::None ||
                     binocularGazeModel_.valid ||
                     cyclopeanQuadraticModel_.valid;
       gaze.model = activeCalibrationModel_;
@@ -6034,6 +6170,7 @@ private:
     calibrationComparison_ = etcap::ModelComparison{};
     binocularGazeModel_ = etcap::BinocularGazeModel{};
     cyclopeanQuadraticModel_ = etcap::CyclopeanQuadraticModel{};
+    cxCy2UvModel_ = etcap::BinocularCxCy2UvModel{};
     pupilLabsBinocularPipeline_.setModel(binocularGazeModel_);
     latestPupilLabsUpdate_ = etcap::PupilLabsGazeUpdate{};
     mappedGazeValid_ = false;
@@ -6084,8 +6221,17 @@ private:
     if (!calibrationRunning()) {
       return;
     }
+    const std::filesystem::path partialCalibrationDir = calibrationSessionDir_;
     stopCalibrationRawRecording();
     calibrationSessionDir_.clear();
+    if (!partialCalibrationDir.empty()) {
+      std::error_code removeErr;
+      std::filesystem::remove_all(partialCalibrationDir, removeErr);
+      if (removeErr) {
+        qWarning("Failed to clean up cancelled calibration directory: %s",
+                 removeErr.message().c_str());
+      }
+    }
     if (calibrationTargetWindow_.isVisible()) {
       calibrationTargetWindow_.finish();
     }
@@ -6338,7 +6484,10 @@ private:
       eye0 = binocularObservation(rightNearEyeResult_, 0);
       eye1 = binocularObservation(nearEyeResult_, 1);
     }
-    const bool hasPair = binocularMode_ && eye0.valid && eye1.valid;
+    const bool left2dValid = nearEyeResult_.pupilDetected && nearEyeResult_.pupil.valid;
+    const bool right2dValid =
+        binocularMode_ && rightNearEyeResult_.pupilDetected && rightNearEyeResult_.pupil.valid;
+    const bool hasPair = binocularMode_ && ((eye0.valid && eye1.valid) || (left2dValid && right2dValid));
     const bool sceneRayValid =
         !binocularMode_ ||
         etcap::scenePixelToUnitRay(target.center, activeSceneIntrinsics_, &sceneRay);
@@ -6348,9 +6497,9 @@ private:
     gateInput.targetValid = target.valid && sceneRayValid;
     gateInput.targetCurrent = calibrationTargetSceneSequence_ == sceneSnapshot_.sequence;
     gateInput.leftEyeRoiStable = hasStableNearEyeRoi();
-    gateInput.leftEye3dValid = binocularMode_ ? eye1.valid : hasRealtimeNearEyeGaze();
+    gateInput.leftEye3dValid = left2dValid || (binocularMode_ ? eye1.valid : hasRealtimeNearEyeGaze());
     gateInput.rightEyeRoiStable = hasStableRightNearEyeRoi();
-    gateInput.rightEye3dValid = binocularMode_ && eye0.valid;
+    gateInput.rightEye3dValid = binocularMode_ && (right2dValid || eye0.valid);
     gateInput.pairCurrent = hasPair;
     gateInput.sceneSequence = sceneSnapshot_.sequence;
     gateInput.leftEyeSequence =
@@ -6409,7 +6558,12 @@ private:
       sample.rightNearEyeDiffMeanNorm = rightNearEyeResult_.diffMeanNorm;
       sample.rightNearEyeDiffMaxNorm = rightNearEyeResult_.diffMaxNorm;
     }
+    sample.leftPupilValid = left2dValid;
     sample.pupilCenterPx = QPointF(nearEyeResult_.pupil.cx, nearEyeResult_.pupil.cy);
+    sample.rightPupilValid = right2dValid;
+    if (right2dValid) {
+      sample.rightPupilCenterPx = QPointF(rightNearEyeResult_.pupil.cx, rightNearEyeResult_.pupil.cy);
+    }
     sample.pupilMajorRadiusPx = nearEyeResult_.pupil.majorRadius;
     sample.pupilMinorRadiusPx = nearEyeResult_.pupil.minorRadius;
     sample.pupilThetaRadians = nearEyeResult_.pupil.thetaRadians;
@@ -6521,6 +6675,8 @@ private:
       return;
     }
     activeSceneIntrinsics_ = intrinsics;
+    cxCy2UvModel_ = etcap::fitBinocularCxCy2UvModel(
+        calibrationSamples_, binocularMode_, intrinsics);
     calibrationComparison_ = etcap::fitAndSelectCalibrationModels(
         calibrationSamples_, intrinsics, realWorldMode);
     activeCalibrationModel_ = calibrationComparison_.selected;
@@ -6539,23 +6695,18 @@ private:
           calibrationSamples_, binocularCalibrationSamples_, intrinsics,
           &binocularGazeModel_);
     }
-    if (!binocularMode_ &&
-        !etcap::hasRequiredCalibrationMapping(
-            false, activeCalibrationModel_, cyclopeanQuadraticModel_.valid)) {
-      failCalibration(QStringLiteral("校准质量不足，请调整佩戴后重试"));
+    const bool hasValidMapping = cxCy2UvModel_.valid() ||
+                                 etcap::hasRequiredCalibrationMapping(
+                                     binocularMode_, activeCalibrationModel_,
+                                     cyclopeanQuadraticModel_.valid);
+    if (!hasValidMapping) {
+      failCalibration(binocularMode_
+                          ? QStringLiteral("双目校准质量不足，请调整佩戴后重试")
+                          : QStringLiteral("校准质量不足，请调整佩戴后重试"));
       return;
     }
-    // Lite exposes only the cyclopean quadratic mapping.  A successful
-    // geometry fit is diagnostic and must not make calibration look complete
-    // when the only recording model is unavailable.
-    if (binocularMode_ &&
-        !etcap::hasRequiredCalibrationMapping(
-            true, activeCalibrationModel_, cyclopeanQuadraticModel_.valid)) {
-      failCalibration(
-          QStringLiteral("双目校准质量不足，请调整佩戴后重试"));
-      return;
-    }
-    if (!stabilizeCalibrationEyeModels()) {
+    // Best-effort 3D model freeze only; 2D cxcy2uv_quadratic does not fail if 3D pye3d is unconverged.
+    if (!cxCy2UvModel_.valid() && !stabilizeCalibrationEyeModels()) {
       failCalibration(QStringLiteral("眼睛位置不稳定，请保持佩戴稳定后重新校准"));
       return;
     }
@@ -6589,6 +6740,17 @@ private:
           snapshotContext.cyclopeanModel = &cyclopeanQuadraticModel_;
           reportContext.cyclopeanModel = &cyclopeanQuadraticModel_;
         }
+      }
+      if (cxCy2UvModel_.valid()) {
+        reportContext.cxCy2UvModel = &cxCy2UvModel_;
+        reportContext.cxCy2UvBinocular = binocularMode_;
+        reportContext.sceneIntrinsics = &activeSceneIntrinsics_;
+        QString cxcyError;
+        (void)etcap::writeCxCy2UvMappingJson(
+            output, cxCy2UvModel_, binocularMode_,
+            activeSceneIntrinsics_.valid ? activeSceneIntrinsics_.imageWidth : 1920,
+            activeSceneIntrinsics_.valid ? activeSceneIntrinsics_.imageHeight : 1080,
+            &cxcyError);
       }
       QString snapshotError;
       const bool mappingSaved = etcap::writeActiveMappingSnapshot(
@@ -6789,15 +6951,45 @@ private:
       return;
     }
     if (recording_) {
-      banner_ = missingCameraBanner;
+      const qint64 elapsedMs = recordingElapsed_.isValid() ? recordingElapsed_.elapsed() : 0;
+      const bool cameraDisconnectedNow = !missingCameraBanner.isEmpty();
+      if (cameraDisconnectedNow && !recordingDisconnectActive_) {
+        recordingDisconnectActive_ = true;
+        recordingDisconnectStartMs_ = elapsedMs;
+        ++recordingDisconnectCount_;
+      } else if (!cameraDisconnectedNow && recordingDisconnectActive_) {
+        recordingDisconnectActive_ = false;
+        const qint64 gapMs = qMax<qint64>(0, elapsedMs - recordingDisconnectStartMs_);
+        recordingTotalDisconnectMs_ += gapMs;
+        recordingDisconnectIntervals_.push_back(
+            QStringLiteral("%1-%2")
+                .arg(formatRecordingOffsetMmSs(recordingDisconnectStartMs_),
+                     formatRecordingOffsetMmSs(elapsedMs)));
+      }
       stage_ = QStringLiteral("正在录制眼动数据");
       cameraState_ = QStringLiteral("设备采集中");
       const std::uint64_t dropped = eye_.recordingStats().droppedByWriterQueue +
                                     scene_.recordingStats().droppedByWriterQueue +
                                     (binocularMode_
                                          ? rightEye_.recordingStats().droppedByWriterQueue
-                                         : 0U);
-      actionFeedback_ = !analysisWriterError_.isEmpty()
+                                         : 0U) +
+                                    droppedFramesForTest_;
+      const std::uint64_t failedWrites = eye_.recordingStats().failedWrites +
+                                         scene_.recordingStats().failedWrites +
+                                         (binocularMode_
+                                              ? rightEye_.recordingStats().failedWrites
+                                              : 0U);
+      const bool writeAnomaly = !analysisWriterError_.isEmpty() || failedWrites > 0;
+      if (writeAnomaly) {
+        banner_ = QStringLiteral("录像写入异常，请停止录制并检查保存位置");
+      } else if (cameraDisconnectedNow) {
+        banner_ = missingCameraBanner;
+      } else if (dropped > 0) {
+        banner_ = QStringLiteral("录制异常：已丢失 %1 帧，请检查磁盘写入负载").arg(dropped);
+      } else {
+        banner_.clear();
+      }
+      actionFeedback_ = writeAnomaly
                             ? QStringLiteral("录像写入异常，请停止录制并检查保存位置")
                             : dropped > 0
                                   ? QStringLiteral("正在录制，已丢失 %1 帧").arg(dropped)
@@ -6927,7 +7119,9 @@ private:
   }
 
   [[nodiscard]] std::optional<QPointF> activeMappedGazePoint() const {
-    if (mappedGazeSource_ == QStringLiteral("test") && mappedGazeValid_ &&
+    if ((mappedGazeSource_ == QStringLiteral("test") ||
+         mappedGazeSource_ == QStringLiteral("cxcy2uv_quadratic")) &&
+        mappedGazeValid_ &&
         std::isfinite(mappedGazePoint_.x()) &&
         std::isfinite(mappedGazePoint_.y())) {
       return mappedGazePoint_;
@@ -7139,49 +7333,15 @@ private:
       return;
     }
 
+    // 2D pupil ellipse contour only (no 3D eyeball sphere circle overlay).
     if (result.pupilDetected) {
       const QColor pupilColor = nearEyeOverlayColor(etcap::kNearEyePupilOverlayColorHex);
-      const QRect &roi = result.pupilRoi;
-      if (roi.width() > 0 && roi.height() > 0) {
-        const QPointF topLeft = etcap::mapNearEyeSourcePoint(sourceRect, imageRect, roi.topLeft());
-        const QPointF bottomRight = etcap::mapNearEyeSourcePoint(sourceRect, imageRect, roi.bottomRight());
-        painter.save();
-        painter.setPen(QPen(pupilColor, etcap::kNearEyePupilRoiPenWidth));
-        painter.setBrush(Qt::NoBrush);
-        painter.drawRect(QRectF(topLeft, bottomRight).normalized());
-        painter.restore();
-      }
       etcap::drawNearEyeSourceEllipse(
           painter, sourceRect, imageRect, result.pupil.valid, result.pupil.cx,
           result.pupil.cy, result.pupil.majorRadius, result.pupil.minorRadius,
           result.pupil.thetaRadians,
           etcap::nearEyePupilOverlayPen(pupilColor, sourceRect, imageRect));
     }
-
-    if (!result.eyeModelValid) {
-      return;
-    }
-    painter.save();
-    etcap::clipNearEyeOverlayToPreview(painter, imageRect);
-
-    const pye3d::Pye3dResult &model = result.eyeModel;
-    etcap::drawNearEyeSourceEllipse(
-        painter, sourceRect, imageRect, model.projectedSphere.valid, model.projectedSphere.cx,
-        model.projectedSphere.cy, model.projectedSphere.majorRadius, model.projectedSphere.minorRadius,
-        model.projectedSphere.thetaRadians, QPen(nearEyeOverlayColor("#18c7ff"), 1.5));
-    etcap::drawNearEyeSourceEllipse(
-        painter, sourceRect, imageRect, model.projectedEllipse.valid, model.projectedEllipse.cx,
-        model.projectedEllipse.cy, model.projectedEllipse.majorRadius, model.projectedEllipse.minorRadius,
-        model.projectedEllipse.thetaRadians, QPen(nearEyeOverlayColor("#ffcc44"), 1.5));
-
-    if (model.projectedSphere.valid) {
-      const QPointF center = etcap::mapNearEyeSourcePoint(
-          sourceRect, imageRect, QPointF(model.projectedSphere.cx, model.projectedSphere.cy));
-      etcap::drawFilledMarkerPreservingPainterState(
-          painter, center, 2.5, nearEyeOverlayColor("#101010"), nearEyeOverlayColor("#18c7ff"), 2);
-    }
-
-    painter.restore();
   }
 
   [[nodiscard]] QColor nearEyeOverlayColor(const char *value) const {
@@ -7456,6 +7616,15 @@ private:
     painter.drawText(QRectF(819, top + 46, 240, 22),
                      Qt::AlignLeft | Qt::AlignVCenter,
                      softwareInformationText());
+    setPainterFont(painter, 9.0, QFont::Normal, 0.1);
+    painter.setPen(color("#9e9ea6"));
+    const QString buildText = QFontMetrics(painter.font()).elidedText(
+        softwareBuildSummaryText(), Qt::ElideRight, 240);
+    painter.drawText(QRectF(819, top + 70, 240, 18), Qt::AlignLeft | Qt::AlignVCenter, buildText);
+    const QString deviceSummary = QFontMetrics(painter.font()).elidedText(
+        connectedDeviceSummaryText(), Qt::ElideRight, 240);
+    painter.setPen(color("#d0d0d6"));
+    painter.drawText(QRectF(819, top + 92, 240, 18), Qt::AlignLeft | Qt::AlignVCenter, deviceSummary);
     setPainterFont(painter, 9.5, QFont::Normal, 0.1);
     painter.setPen(color("#b8b8be"));
     const QString activationText =
@@ -7482,13 +7651,13 @@ private:
             : QStringLiteral("授权状态：%1")
                   .arg(applicationLicenseStatus_.locked() ? QStringLiteral("已过期")
                                                           : QStringLiteral("有效"));
-    painter.drawText(QRectF(819, top + 74, 240, 20), Qt::AlignLeft | Qt::AlignVCenter, activationText);
-    painter.drawText(QRectF(819, top + 98, 240, 20), Qt::AlignLeft | Qt::AlignVCenter, expiryText);
+    painter.drawText(QRectF(819, top + 120, 240, 20), Qt::AlignLeft | Qt::AlignVCenter, activationText);
+    painter.drawText(QRectF(819, top + 144, 240, 20), Qt::AlignLeft | Qt::AlignVCenter, expiryText);
     painter.setPen(color("#22c997"));
-    painter.drawText(QRectF(819, top + 122, 240, 20), Qt::AlignLeft | Qt::AlignVCenter, remainText);
+    painter.drawText(QRectF(819, top + 168, 240, 20), Qt::AlignLeft | Qt::AlignVCenter, remainText);
 
     painter.setPen(QPen(QColor(255, 255, 255, 25), 1));
-    painter.drawLine(QPointF(819, top + 150), QPointF(1059, top + 150));
+    painter.drawLine(QPointF(819, top + 196), QPointF(1059, top + 196));
     const QRectF feedbackRect = infoFeedbackButtonRect(top);
     painter.setBrush(infoFeedbackHovered_ ? QColor(238, 38, 49, 48) : QColor(34, 34, 38, 235));
     painter.setPen(QPen(infoFeedbackHovered_ ? color("#ee2631") : QColor(255, 255, 255, 48), 1));
@@ -7538,7 +7707,7 @@ private:
                        QPointF(1059, top + offset));
     }
     painter.restore();
-    // Order from top to bottom: 双目模式 -> 前视相机 -> 近眼相机（左） -> 近眼相机（右）
+    // Order from top to bottom: 双目模式 -> 切换硬件套件/帧率档位 -> 前视相机 -> 近眼相机（左） -> 近眼相机（右）
     const bool isProV1 = activeHardwareKit_ == etcap::HardwareKit::ProV1;
     const bool waitingForAutoDetectKit =
         !demoMode_ && !capturePipelineStarted_ && !hardwareKitPinnedByUser_;
@@ -7547,34 +7716,45 @@ private:
         waitingForAutoDetectKit ? preferredBinocularMode_ : (isProV1 ? false : binocularMode_);
     drawSettingsToggle(painter, top + 52, QStringLiteral("双目模式"),
                        binocularToggleChecked, binocularToggleEnabled);
-    drawDeviceSelectionRow(painter, top + 91, QStringLiteral("前视相机"),
+    {
+      setPainterFont(painter, 11.5, QFont::Normal, 0.2);
+      painter.setPen(color("#ededef"));
+      painter.drawText(QRectF(819, top + 91, 226, 39),
+                       Qt::AlignLeft | Qt::AlignVCenter,
+                       QStringLiteral("切换硬件套件 / 帧率档位"));
+      painter.setPen(color("#8c8c92"));
+      painter.drawText(QRectF(1050, top + 91, 15, 39),
+                       Qt::AlignHCenter | Qt::AlignVCenter,
+                       QStringLiteral("›"));
+    }
+    drawDeviceSelectionRow(painter, top + 130, QStringLiteral("前视相机"),
                            CameraRole::Scene);
     if (isProV1) {
       setPainterFont(painter, 11, QFont::Normal, 0.2);
       painter.setPen(color("#5b5b5f"));
-      painter.drawText(QRectF(819, top + 130, 115, 39),
+      painter.drawText(QRectF(819, top + 169, 115, 39),
                        Qt::AlignLeft | Qt::AlignVCenter,
                        QStringLiteral("近眼相机（左）"));
       setPainterFont(painter, 9, QFont::Normal, 0.1);
       painter.setPen(color("#66666b"));
-      painter.drawText(QRectF(934, top + 130, 115, 39),
+      painter.drawText(QRectF(934, top + 169, 115, 39),
                        Qt::AlignRight | Qt::AlignVCenter,
                        QStringLiteral("Pro 未配备"));
-      drawDeviceSelectionRow(painter, top + 169,
+      drawDeviceSelectionRow(painter, top + 208,
                              QStringLiteral("近眼相机（右）"),
                              CameraRole::LeftEye, false);
     } else {
-      drawDeviceSelectionRow(painter, top + 130,
+      drawDeviceSelectionRow(painter, top + 169,
                              QStringLiteral("近眼相机（左）"),
                              CameraRole::LeftEye, false);
       if (binocularMode_) {
-        drawDeviceSelectionRow(painter, top + 169,
+        drawDeviceSelectionRow(painter, top + 208,
                                QStringLiteral("近眼相机（右）"),
                                CameraRole::RightEye, false);
       } else {
         setPainterFont(painter, 10, QFont::Normal, 0.2);
         painter.setPen(color("#66666b"));
-        painter.drawText(QRectF(819, top + 169, 240, 39),
+        painter.drawText(QRectF(819, top + 208, 240, 39),
                          Qt::AlignLeft | Qt::AlignVCenter,
                          QStringLiteral("开启双目模式后启用右近眼通道"));
       }
@@ -7737,11 +7917,21 @@ private:
     case 3: rawRecordingAllowed_ = enabled; break;
     default: return;
     }
+    if (!settingsPersistenceDisabledForTest_) {
+      auto settings = applicationSettings();
+      settings->setValue(QString::fromLatin1(kShowGazeSetting), showGaze_);
+      settings->setValue(QString::fromLatin1(kShowEyePreviewSetting), showEyePreview_);
+      settings->setValue(QString::fromLatin1(kShowEyeOverlaySetting), showEyeOverlay_);
+      settings->setValue(QString::fromLatin1(kRawRecordingAllowedSetting), rawRecordingAllowed_);
+    }
     settingsFeedback_ = QStringLiteral("%1：%2").arg(settingLabel(settingIndex), enabled ? QStringLiteral("开启") : QStringLiteral("关闭"));
   }
 
   void setOverlayOpacity(int opacity) {
     overlayOpacity_ = std::clamp(opacity, 10, 100);
+    if (!settingsPersistenceDisabledForTest_) {
+      applicationSettings()->setValue(QString::fromLatin1(kOverlayOpacitySetting), overlayOpacity_);
+    }
     settingsFeedback_ =
         QStringLiteral("%1：%2%")
             .arg(nearEyeDetectionOpacitySettingLabel())
@@ -7755,6 +7945,9 @@ private:
 
   void setEyePreviewScale(int percent) {
     eyePreviewScalePercent_ = std::clamp(percent, kEyePreviewScaleMinPercent, kEyePreviewScaleMaxPercent);
+    if (!settingsPersistenceDisabledForTest_) {
+      applicationSettings()->setValue(QString::fromLatin1(kEyePreviewScaleSetting), eyePreviewScalePercent_);
+    }
     settingsFeedback_ =
         QStringLiteral("%1：%2%")
             .arg(eyeImageSizeSettingLabel())
@@ -7871,13 +8064,16 @@ private:
           this, QStringLiteral("选择录制保存位置"), outputRoot_);
       if (!selected.isEmpty()) {
         outputRoot_ = QDir::toNativeSeparators(selected);
-        actionFeedback_ = QStringLiteral("保存位置：%1").arg(outputRoot_);
+        if (!settingsPersistenceDisabledForTest_) {
+          applicationSettings()->setValue(QString::fromLatin1(kOutputRootSetting), outputRoot_);
+        }
+        setStickyActionFeedback(QStringLiteral("保存位置：%1").arg(outputRoot_));
       }
       update();
       return true;
     }
     if (panel_ == Panel::Device) {
-      // Order: top+52 双目模式, top+91 前视相机, top+130 近眼左, top+169 近眼右
+      // Order: top+52 双目模式, top+91 切换硬件套件/帧率档位, top+130 前视相机, top+169 近眼左, top+208 近眼右
       if (QRectF(805, top + 52, 268, 39).contains(point)) {
         const bool waitingForAutoDetectKit =
             !demoMode_ && !capturePipelineStarted_ && !hardwareKitPinnedByUser_;
@@ -7886,6 +8082,10 @@ private:
         return true;
       }
       if (QRectF(805, top + 91, 268, 39).contains(point)) {
+        showHardwareKitSelectionMenu();
+        return true;
+      }
+      if (QRectF(805, top + 130, 268, 39).contains(point)) {
         showCameraSelectionMenu(CameraRole::Scene);
         return true;
       }
@@ -8320,9 +8520,10 @@ private:
 
     QString acceptedId;
     const auto tryAccept = [&] {
-      const QString cleaned = etcap::sanitizeSessionToken(input->text());
-      if (cleaned.isEmpty()) {
-        errorLbl->setText(QStringLiteral("请输入有效的被试编号（字母或数字）"));
+      QString cleaned;
+      QString validationError;
+      if (!etcap::validateSubjectIdInput(input->text(), &cleaned, &validationError)) {
+        errorLbl->setText(validationError);
         errorLbl->setVisible(true);
         dialog.adjustSize();
         input->setFocus();
@@ -8393,6 +8594,9 @@ private:
   }
 
   [[nodiscard]] bool hasActiveMappingForRecording() const {
+    if (cxCy2UvModel_.valid()) {
+      return true;
+    }
     if (binocularMode_) {
       return binocularMappingMethod_ == BinocularMappingMethod::PupilLabsGeometry
                  ? binocularGazeModel_.valid
@@ -8403,7 +8607,8 @@ private:
   }
 
   [[nodiscard]] bool hasAnyCalibrationArtifact() const {
-    return activeCalibrationModel_ != etcap::CalibrationModel::None ||
+    return cxCy2UvModel_.valid() ||
+           activeCalibrationModel_ != etcap::CalibrationModel::None ||
            calibrationComparison_.mapT6.report.valid ||
            calibrationComparison_.quadratic.report.valid ||
            binocularGazeModel_.valid || cyclopeanQuadraticModel_.valid ||
@@ -8477,6 +8682,7 @@ private:
     calibrationComparison_ = etcap::ModelComparison{};
     binocularGazeModel_ = etcap::BinocularGazeModel{};
     cyclopeanQuadraticModel_ = etcap::CyclopeanQuadraticModel{};
+    cxCy2UvModel_ = etcap::BinocularCxCy2UvModel{};
     pupilLabsBinocularPipeline_.setModel(binocularGazeModel_);
     latestPupilLabsUpdate_ = etcap::PupilLabsGazeUpdate{};
     lastMatchedEyeSequences_.fill(std::numeric_limits<uint32_t>::max());
@@ -8753,6 +8959,14 @@ private:
       actionFeedback_ = QStringLiteral("无法创建录像文件，请检查保存位置后重试");
       return false;
     }
+    recordingDisconnectActive_ = false;
+    recordingDisconnectStartMs_ = 0;
+    recordingDisconnectCount_ = 0;
+    recordingTotalDisconnectMs_ = 0;
+    recordingDisconnectIntervals_.clear();
+    droppedFramesForTest_ = 0;
+    analysisWriterError_.clear();
+    analysisWriterFailed_ = false;
     if (demoMode_) {
       recording_ = true;
       recordingRawOnly_ = false;
@@ -8793,6 +9007,16 @@ private:
           snapshotContext.cyclopeanModel = &cyclopeanQuadraticModel_;
           reportContext.cyclopeanModel = &cyclopeanQuadraticModel_;
         }
+      }
+      if (cxCy2UvModel_.valid()) {
+        reportContext.cxCy2UvModel = &cxCy2UvModel_;
+        reportContext.cxCy2UvBinocular = binocularMode_;
+        reportContext.sceneIntrinsics = &activeSceneIntrinsics_;
+        (void)etcap::writeCxCy2UvMappingJson(
+            session, cxCy2UvModel_, binocularMode_,
+            activeSceneIntrinsics_.valid ? activeSceneIntrinsics_.imageWidth : 1920,
+            activeSceneIntrinsics_.valid ? activeSceneIntrinsics_.imageHeight : 1080,
+            &error);
       }
       mappingSaved = etcap::writeActiveMappingSnapshot(
           session, activeCalibrationModel_, calibrationComparison_,
@@ -8944,15 +9168,26 @@ private:
         analysisWriterError_ = rightCloseError;
         analysisWriterFailed_ = true;
       }
+      if (recordingDisconnectActive_) {
+        recordingDisconnectActive_ = false;
+        const qint64 gapMs = qMax<qint64>(0, durationMs - recordingDisconnectStartMs_);
+        recordingTotalDisconnectMs_ += gapMs;
+        recordingDisconnectIntervals_.push_back(
+            QStringLiteral("%1-%2")
+                .arg(formatRecordingOffsetMmSs(recordingDisconnectStartMs_),
+                     formatRecordingOffsetMmSs(durationMs)));
+      }
+      const bool streamRestarted = recordingDisconnectCount_ > 0 ||
+                                   sceneStats.sequenceDiscontinuities > 0 ||
+                                   eyeStats.sequenceDiscontinuities > 0 ||
+                                   (binocularMode_ &&
+                                    rightEyeStats.sequenceDiscontinuities > 0);
       const bool sessionComplete = !analysisWriterFailed_ && sceneStats.failedWrites == 0 &&
                                    eyeStats.failedWrites == 0 && sceneStats.writtenFrames > 0 &&
-                                   eyeStats.writtenFrames > 0 &&
-                                   sceneStats.sequenceDiscontinuities == 0 &&
-                                   eyeStats.sequenceDiscontinuities == 0 &&
+                                   eyeStats.writtenFrames > 0 && !streamRestarted &&
                                    (!binocularMode_ ||
                                     (rightEyeStats.failedWrites == 0 &&
-                                     rightEyeStats.writtenFrames > 0 &&
-                                     rightEyeStats.sequenceDiscontinuities == 0));
+                                     rightEyeStats.writtenFrames > 0));
       recording_ = false;
       lastObservedAnalysisSequence_ = std::numeric_limits<uint32_t>::max();
       lastObservedRightAnalysisSequence_ = std::numeric_limits<uint32_t>::max();
@@ -8961,6 +9196,27 @@ private:
       recordingAnalysisStartSteadySeconds_ = 0.0;
       recordingRightAnalysisStartSteadySeconds_ = 0.0;
       recordingElapsed_.invalidate();
+      const auto buildIncompleteWarning = [&]() -> QString {
+        if (streamRestarted) {
+          QString detail = QStringLiteral("录像未完整保存：录制期间相机断开");
+          if (recordingDisconnectCount_ > 0) {
+            const double missingSec = static_cast<double>(recordingTotalDisconnectMs_) / 1000.0;
+            detail += QStringLiteral("（断流 %1 次，缺失约 %2 秒")
+                          .arg(recordingDisconnectCount_)
+                          .arg(missingSec, 0, 'f', 1);
+            if (!recordingDisconnectIntervals_.isEmpty()) {
+              detail += QStringLiteral("：%1").arg(recordingDisconnectIntervals_.join(QStringLiteral("、")));
+            }
+            detail += QStringLiteral("）");
+            if (recordingTotalDisconnectMs_ >= 1000) {
+              detail += QStringLiteral("，建议重录");
+            }
+          }
+          detail += QStringLiteral("。原始文件与质量报告已保留。");
+          return detail;
+        }
+        return QStringLiteral("录像未完整保存：磁盘写入失败（请检查保存位置剩余空间或目录权限）。已写入的原始文件与质量报告已保留。");
+      };
       if (rawOnly) {
         etcap::SessionUsabilityStats usability;
         if (sessionComplete && !sessionDir.empty()) {
@@ -8987,7 +9243,19 @@ private:
             }
           }
         } else {
-          actionFeedback_ = QStringLiteral("原始录像未完整保存，原始文件与质量报告已保留");
+          const QString warnMsg = buildIncompleteWarning();
+          packagingFeedback_ = warnMsg;
+          packagingFeedbackElapsed_.restart();
+          setStickyActionFeedback(warnMsg);
+          showTransientNotification(warnMsg);
+          if (showCompletion) {
+            summary.incomplete = true;
+            summary.warningSummary = warnMsg;
+            presentRecordingCompletion(std::move(summary), recordingPath_, true);
+          }
+        }
+        if (recordingStoppedHandler_) {
+          recordingStoppedHandler_();
         }
         return;
       }
@@ -9000,15 +9268,21 @@ private:
         job.calSummary = calSummary;
         job.summary = std::move(summary);
         enqueuePackagingJob(std::move(job));
-        actionFeedback_ = QStringLiteral("已转入后台打包 .xdc（可立即开始下一次录制）");
+        setStickyActionFeedback(QStringLiteral("已转入后台打包 .xdc（可立即开始下一次录制）"));
       } else {
-        const bool streamRestarted = sceneStats.sequenceDiscontinuities > 0 ||
-                                     eyeStats.sequenceDiscontinuities > 0 ||
-                                     (binocularMode_ &&
-                                      rightEyeStats.sequenceDiscontinuities > 0);
-        actionFeedback_ = streamRestarted
-                              ? QStringLiteral("录像未完整保存：录制时相机断开，原始文件已保留")
-                              : QStringLiteral("录像未完整保存，请检查保存位置；原始文件已保留");
+        const QString warnMsg = buildIncompleteWarning();
+        packagingFeedback_ = warnMsg;
+        packagingFeedbackElapsed_.restart();
+        setStickyActionFeedback(warnMsg);
+        showTransientNotification(warnMsg);
+        if (showCompletion) {
+          summary.incomplete = true;
+          summary.warningSummary = warnMsg;
+          presentRecordingCompletion(std::move(summary), recordingPath_, true);
+        }
+      }
+      if (recordingStoppedHandler_) {
+        recordingStoppedHandler_();
       }
       return;
     }
@@ -9021,7 +9295,10 @@ private:
     recordingAnalysisStartSteadySeconds_ = 0.0;
     recordingRightAnalysisStartSteadySeconds_ = 0.0;
     recordingElapsed_.invalidate();
-    actionFeedback_ = QStringLiteral("演示录制已停止（未写入文件）");
+    setStickyActionFeedback(QStringLiteral("演示录制已停止（未写入文件）"));
+    if (recordingStoppedHandler_) {
+      recordingStoppedHandler_();
+    }
   }
 
   struct PackagingJob {
@@ -9436,6 +9713,7 @@ private:
   etcap::BinocularRigExtrinsics activeBinocularRigExtrinsics_;
   etcap::BinocularGazeModel binocularGazeModel_;
   etcap::CyclopeanQuadraticModel cyclopeanQuadraticModel_;
+  etcap::BinocularCxCy2UvModel cxCy2UvModel_;
   etcap::CyclopeanQuadraticLivePrediction cyclopeanQuadraticPrediction_;
   QPointF mappedGazePoint_;
   etcap::OrganicGazeTrail mappedGazeTrail_;
@@ -9566,6 +9844,13 @@ private:
   std::vector<etcap::CameraDriverDeviceInfo> driverDevices_;
   QSet<QString> driverGuidancePromptedDeviceKeys_;
   std::function<void()> playbackRequestedHandler_;
+  std::function<void()> recordingStoppedHandler_;
+  bool recordingDisconnectActive_ = false;
+  qint64 recordingDisconnectStartMs_ = 0;
+  int recordingDisconnectCount_ = 0;
+  qint64 recordingTotalDisconnectMs_ = 0;
+  QStringList recordingDisconnectIntervals_;
+  std::uint64_t droppedFramesForTest_ = 0;
   int driverGuidancePromptCountForTest_ = 0;
 };
 
@@ -9646,7 +9931,18 @@ ExperienceWindow::ExperienceWindow(bool demoMode, QWidget *parent,
   modeStack_->addWidget(playbackModePage_);
   modeStack_->setCurrentWidget(acquisitionPage_);
   acquisitionPage_->setPlaybackRequestedHandler(
-      [this] { enterPlaybackMode(); });
+      [this] { (void)enterPlaybackMode(); });
+  acquisitionPage_->setRecordingStoppedHandler([this] {
+    if (pendingLicenseLockAfterRecording_ && !applicationLocked_) {
+      pendingLicenseLockAfterRecording_ = false;
+      const etcap::ApplicationLicenseStatus deferred = pendingLicenseLockStatus_;
+      QTimer::singleShot(0, this, [this, deferred] {
+        if (!applicationLocked_) {
+          enterApplicationLockedMode(deferred);
+        }
+      });
+    }
+  });
   acquisitionPage_->setApplicationLicenseStatus(applicationLicenseStatus_);
   acquisitionPage_->setApplicationLicenseWarningText(
       applicationLicenseWarningText_);
@@ -9677,6 +9973,15 @@ void ExperienceWindow::refreshApplicationLicense(const QDateTime &currentTime) {
                                       : QDateTime::currentDateTimeUtc();
   applicationLicenseStatus_ = applicationLicenseGuard_->evaluate(effectiveTime);
   if (applicationLicenseStatus_.locked()) {
+    if (acquisitionPage_ != nullptr && acquisitionPage_->isRecordingActive()) {
+      pendingLicenseLockAfterRecording_ = true;
+      pendingLicenseLockStatus_ = applicationLicenseStatus_;
+      applicationLicenseWarningText_ =
+          QStringLiteral("软件授权已到期，当前录制完成后将自动锁定，请尽快停止并保存");
+      acquisitionPage_->setApplicationLicenseStatus(applicationLicenseStatus_);
+      acquisitionPage_->setApplicationLicenseWarningText(applicationLicenseWarningText_);
+      return;
+    }
     enterApplicationLockedMode(applicationLicenseStatus_);
     return;
   }
@@ -9729,11 +10034,49 @@ void ExperienceWindow::enterApplicationLockedMode(
   applicationLockedPage_->update();
 }
 
+bool ExperienceWindow::confirmLeaveAcquisitionForPlayback(bool openingFile) {
+  if (acquisitionPage_ == nullptr || modeStack_ == nullptr ||
+      modeStack_->currentWidget() == playbackModePage_) {
+    return true;
+  }
+  const bool recordingActive = acquisitionPage_->isRecordingActive();
+  const bool calibrationActive = acquisitionPage_->isCalibrationActive();
+  if (!recordingActive && !calibrationActive) {
+    return true;
+  }
+  if (playbackInterruptConfirmResultForTest_ >= 0) {
+    return playbackInterruptConfirmResultForTest_ > 0;
+  }
+  const QString title = QStringLiteral("确认切换到录像回放");
+  const QString message = recordingActive
+      ? (openingFile
+             ? QStringLiteral("当前正在录制眼动数据，打开该 .xdc 录像将立即停止录制。是否停止录制并打开回放？")
+             : QStringLiteral("当前正在录制眼动数据，切换至录像回放将立即停止录制。是否停止录制并打开回放？"))
+      : (openingFile
+             ? QStringLiteral("当前正在进行校准，打开该 .xdc 录像将取消本次校准。是否取消校准并打开回放？")
+             : QStringLiteral("当前正在进行校准，切换至录像回放将取消本次校准。是否取消校准并打开回放？"));
+  const QString confirmLabel = recordingActive
+      ? QStringLiteral("停止并打开回放")
+      : QStringLiteral("取消校准并打开回放");
+  QMessageBox box(QMessageBox::Question, title, message, QMessageBox::NoButton, this);
+  QPushButton *confirmBtn = box.addButton(confirmLabel, QMessageBox::AcceptRole);
+  QPushButton *cancelBtn = box.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
+  box.setDefaultButton(cancelBtn);
+  box.setEscapeButton(cancelBtn);
+  box.exec();
+  return box.clickedButton() == confirmBtn;
+}
+
 bool ExperienceWindow::openRecording(const QString &path) {
   if (applicationLocked_) {
     return false;
   }
-  enterPlaybackMode();
+  if (!confirmLeaveAcquisitionForPlayback(true)) {
+    return false;
+  }
+  if (!enterPlaybackMode()) {
+    return false;
+  }
   return openRecordingImpl(path, true);
 }
 
@@ -9821,13 +10164,16 @@ void ExperienceWindow::suppressSubjectIdPromptForTest(bool suppress) {
   }
 }
 
-void ExperienceWindow::enterPlaybackMode() {
+bool ExperienceWindow::enterPlaybackMode() {
   if (applicationLocked_ || modeStack_ == nullptr ||
       playbackModePage_ == nullptr) {
-    return;
+    return false;
   }
   if (modeStack_->currentWidget() == playbackModePage_) {
-    return;
+    return true;
+  }
+  if (!confirmLeaveAcquisitionForPlayback(false)) {
+    return false;
   }
 
   if (acquisitionPage_ != nullptr) {
@@ -9840,6 +10186,7 @@ void ExperienceWindow::enterPlaybackMode() {
   modeStack_->setCurrentWidget(playbackModePage_);
   page->setFocus(Qt::OtherFocusReason);
   page->update();
+  return true;
 }
 
 void ExperienceWindow::leavePlaybackMode() {
@@ -9866,7 +10213,9 @@ bool ExperienceWindow::openRecordingImpl(
     return false;
   }
   if (modeStack_->currentWidget() != playbackModePage_) {
-    enterPlaybackMode();
+    if (!enterPlaybackMode()) {
+      return false;
+    }
   }
 
   const QPointer<ExperienceWindow> owner(this);
@@ -9987,6 +10336,63 @@ bool ExperienceWindow::infoPanelOpenForTest() const {
 
 QString ExperienceWindow::softwareVersionForTest() const {
   return acquisitionPage_->softwareVersionForTest();
+}
+
+QString ExperienceWindow::softwareBuildSummaryForTest() const {
+  return softwareBuildSummaryText();
+}
+
+QString ExperienceWindow::connectedDeviceSummaryForTest() const {
+  return acquisitionPage_ == nullptr ? QString()
+                                     : acquisitionPage_->connectedDeviceSummaryText();
+}
+
+QString ExperienceWindow::recordingOutputRootForTest() const {
+  return acquisitionPage_ == nullptr ? QString()
+                                     : acquisitionPage_->recordingOutputRootForPlayback();
+}
+
+int ExperienceWindow::eyePreviewScaleForTest() const {
+  return acquisitionPage_ == nullptr ? 0 : acquisitionPage_->eyePreviewScaleForTest();
+}
+
+void ExperienceWindow::setEyePreviewScaleForTest(int percent) {
+  if (acquisitionPage_ != nullptr) {
+    acquisitionPage_->setEyePreviewScaleForTest(percent);
+  }
+}
+
+void ExperienceWindow::setRecordingOutputRootPersistentForTest(const QString &path) {
+  if (acquisitionPage_ != nullptr) {
+    acquisitionPage_->setRecordingOutputRootPersistentForTest(path);
+  }
+}
+
+void ExperienceWindow::setPlaybackInterruptConfirmResultForTest(int result) {
+  playbackInterruptConfirmResultForTest_ = result;
+}
+
+void ExperienceWindow::setRecordingAnomalyForTest(
+    std::uint64_t droppedFrames, const QString &writerError) {
+  if (acquisitionPage_ != nullptr) {
+    acquisitionPage_->setRecordingAnomalyForTest(droppedFrames, writerError);
+  }
+}
+
+bool ExperienceWindow::calibrationRunningForTest() const {
+  return acquisitionPage_ != nullptr && acquisitionPage_->isCalibrationActive();
+}
+
+void ExperienceWindow::setCalibrationSessionDirForTest(const QString &path) {
+  if (acquisitionPage_ != nullptr) {
+    acquisitionPage_->setCalibrationSessionDirForTest(path);
+  }
+}
+
+void ExperienceWindow::startRecordingForTest() {
+  if (acquisitionPage_ != nullptr) {
+    acquisitionPage_->startRecordingForTest();
+  }
 }
 
 int ExperienceWindow::gazeTrailSampleCountForTest() const {

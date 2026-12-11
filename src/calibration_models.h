@@ -42,7 +42,10 @@ struct NinePointSample {
   double rightNearEyeStableSeconds = 0.0;
   double rightNearEyeDiffMeanNorm = 0.0;
   double rightNearEyeDiffMaxNorm = 0.0;
+  bool leftPupilValid = false;
   QPointF pupilCenterPx;
+  bool rightPupilValid = false;
+  QPointF rightPupilCenterPx;
   double pupilMajorRadiusPx = 0.0;
   double pupilMinorRadiusPx = 0.0;
   double pupilThetaRadians = 0.0;
@@ -134,6 +137,44 @@ struct CyclopeanQuadraticLivePrediction {
   CyclopeanObservation observation;
 };
 
+struct CxCyCalibrationPoint {
+  int pointIndex = 0;
+  double cx = 0.0;
+  double cy = 0.0;
+  double u = 0.0;
+  double v = 0.0;
+};
+
+// 2D pupil-center quadratic model (cxcy2uv_quadratic):
+//   features = [1, cx, cy, cx^2, cy^2] (no cx*cy cross term)
+//   u, v each have 5 coefficients solved independently per eye by OLS (SVD),
+//   no regularization, no outlier rejection, minimum 5 detected points.
+struct CxCy2UvQuadraticModel {
+  bool valid = false;
+  QString failureReason;
+  std::array<double, 5> uCoefficients = {};
+  std::array<double, 5> vCoefficients = {};
+  int sampleCount = 0;
+  int pointCount = 0;
+  int imageWidth = 0;
+  int imageHeight = 0;
+  ModelReport validationReport;
+
+  [[nodiscard]] bool predict(double cx, double cy, QPointF *prediction) const;
+};
+
+struct BinocularCxCy2UvModel {
+  CxCy2UvQuadraticModel leftEye;  // Primary eye (Pro right eye or Lite left eye)
+  CxCy2UvQuadraticModel rightEye; // Secondary eye (Lite right eye in binocular mode)
+
+  [[nodiscard]] bool valid() const noexcept {
+    return leftEye.valid || rightEye.valid;
+  }
+  [[nodiscard]] bool predictLive(bool leftDetected, double leftCx, double leftCy,
+                                 bool rightDetected, double rightCx, double rightCy,
+                                 QPointF *prediction) const;
+};
+
 struct ModelComparison {
   MapT6Model mapT6;
   GazeQuadraticModel quadratic;
@@ -208,6 +249,20 @@ inline constexpr int kMinimumRealWorldCalibrationPoints = 6;
     const std::filesystem::path &directory, CalibrationModel activeModel,
     const ModelComparison &comparison, int nearEyeInputRotationDegrees,
     const ActiveMappingSnapshotContext &context, QString *error = nullptr);
+[[nodiscard]] CxCy2UvQuadraticModel fitCxCy2UvQuadraticModel(
+    const std::vector<CxCyCalibrationPoint> &points,
+    const SceneCameraIntrinsics &intrinsics = {});
+[[nodiscard]] BinocularCxCy2UvModel fitBinocularCxCy2UvModel(
+    const std::vector<NinePointSample> &samples,
+    bool binocularMode,
+    const SceneCameraIntrinsics &intrinsics = {});
+[[nodiscard]] bool writeCxCy2UvMappingJson(
+    const std::filesystem::path &directory,
+    const BinocularCxCy2UvModel &model,
+    bool binocularMode,
+    int sceneWidth,
+    int sceneHeight,
+    QString *error = nullptr);
 [[nodiscard]] QString calibrationModelName(CalibrationModel model);
 
 } // namespace etcap

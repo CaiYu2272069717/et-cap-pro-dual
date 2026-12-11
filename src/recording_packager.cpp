@@ -26,7 +26,7 @@
 namespace etcap {
 namespace {
 
-constexpr std::array<const char *, 17> kSessionFiles = {
+constexpr std::array<const char *, 18> kSessionFiles = {
     "Scene.mjpeg",
     "Scene_timestamps.csv",
     "Left Eye.mjpeg",
@@ -36,6 +36,7 @@ constexpr std::array<const char *, 17> kSessionFiles = {
     "eye_tracking.csv",
     "right_eye_tracking.csv",
     "active_mapping.json",
+    "cxcy2uv_mapping.json",
     kCalibrationMappingReportFileName,
     "data.csv",
     "calibration_report.json",

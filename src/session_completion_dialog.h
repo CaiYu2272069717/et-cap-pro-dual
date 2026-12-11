@@ -36,6 +36,8 @@ struct RecordingCompletionSummary {
   std::vector<RecordedChannelSummary> channels;
   QString savedPath;
   QString folderPath;
+  bool incomplete = false;
+  QString warningSummary;
 };
 
 namespace session_completion_detail {
@@ -63,6 +65,11 @@ inline QDialog *makeDialog(QWidget *parent, const QString &title,
     QLabel[reportRole="duration"] { color: #f7f7fa; font-size: 34px; }
     QLabel[reportRole="count"] { font-size: 16px; }
     QLabel[reportRole="error"] { color: #ff9ba0; font-size: 13px; }
+    QLabel[reportRole="incompleteTitle"] { color: #ff7b82; font-size: 24px; font-weight: 600; }
+    QFrame#recordingIncompleteBanner {
+      background-color: #2c191c; border: 1px solid #b53a44; border-radius: 6px;
+    }
+    QLabel#recordingIncompleteWarning { color: #ffd4d7; font-size: 13px; }
     QFrame#recordingMetrics { background-color: #202023; border: 1px solid #3b3b3f; border-radius: 6px; }
     QFrame#reportTitleAccent { background-color: #ee2631; }
     QFrame#reportMetricRule { background-color: #3b3b3f; }
@@ -283,7 +290,9 @@ inline QDialog *createCalibrationCompletionDialog(QWidget *parent, const QImage 
 inline QDialog *createRecordingCompletionDialog(QWidget *parent,
                                                 const RecordingCompletionSummary &summary) {
   using namespace session_completion_detail;
-  auto *dialog = makeDialog(parent, QStringLiteral("采集报告"),
+  const QString dialogTitle = summary.incomplete ? QStringLiteral("采集报告（未完整保存）")
+                                                 : QStringLiteral("采集报告");
+  auto *dialog = makeDialog(parent, dialogTitle,
                             QStringLiteral("recordingCompletionDialog"));
   auto *layout = new QVBoxLayout(dialog);
   layout->setContentsMargins(24, 20, 24, 20);
@@ -308,8 +317,29 @@ inline QDialog *createRecordingCompletionDialog(QWidget *parent,
   accent->setObjectName(QStringLiteral("reportTitleAccent"));
   accent->setFixedSize(3, 22);
   heading->addWidget(accent, 0, Qt::AlignVCenter);
-  heading->addWidget(textLabel(content, QStringLiteral("录制已保存"), "title"), 1);
+  heading->addWidget(
+      textLabel(content,
+                summary.incomplete ? QStringLiteral("录像未完整保存")
+                                   : QStringLiteral("录制已保存"),
+                summary.incomplete ? "incompleteTitle" : "title"),
+      1);
   body->addLayout(heading);
+
+  if (summary.incomplete) {
+    auto *warningBox = new QFrame(content);
+    warningBox->setObjectName(QStringLiteral("recordingIncompleteBanner"));
+    auto *warningLayout = new QVBoxLayout(warningBox);
+    warningLayout->setContentsMargins(14, 10, 14, 10);
+    auto *warningLabel = textLabel(
+        warningBox,
+        summary.warningSummary.isEmpty()
+            ? QStringLiteral("录制过程中发生异常，已写入的原始文件与质量报告已保留。")
+            : summary.warningSummary);
+    warningLabel->setObjectName(QStringLiteral("recordingIncompleteWarning"));
+    warningLabel->setWordWrap(true);
+    warningLayout->addWidget(warningLabel);
+    body->addWidget(warningBox);
+  }
 
   auto *metrics = new QFrame(content);
   metrics->setObjectName(QStringLiteral("recordingMetrics"));

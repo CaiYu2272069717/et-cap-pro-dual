@@ -145,7 +145,8 @@ inline const CameraDeviceInfo *selectBestProV1EyeDevice(
 //   Tier 3: External non-eye, non-built-in UVC camera whose probed DirectShow MJPG
 //           capabilities include 1920x1080 (prefer ~30fps), else >= 1280x720 MJPG.
 inline const CameraDeviceInfo *selectBestProV1SceneDevice(
-    const std::vector<CameraDeviceInfo> &devices) {
+    const std::vector<CameraDeviceInfo> &devices,
+    bool allowSharedLiteScene = false) {
   // Tier 1: Exact Pro V1 scene VID/PID.
   for (const CameraDeviceInfo &device : devices) {
     if (device.vid == kProV1SceneCameraVid && device.pid == kProV1SceneCameraPid) {
@@ -159,9 +160,14 @@ inline const CameraDeviceInfo *selectBestProV1SceneDevice(
   if (!hasProV1Eye) {
     return nullptr;
   }
-  for (const CameraDeviceInfo &device : devices) {
-    if (device.vid == kLiteSceneCameraVid && device.pid == kLiteSceneCameraPid) {
-      return &device;
+  const bool hasLiteEye = std::any_of(devices.begin(), devices.end(), [](const CameraDeviceInfo &d) {
+    return (d.vid == kLiteEyeCameraVid && d.pid == kLiteEyeCameraPid);
+  });
+  if (!hasLiteEye || allowSharedLiteScene) {
+    for (const CameraDeviceInfo &device : devices) {
+      if (device.vid == kLiteSceneCameraVid && device.pid == kLiteSceneCameraPid) {
+        return &device;
+      }
     }
   }
   // Tier 3a: Any external USB camera with 1920x1080 MJPG (prefer ~30fps).
@@ -170,6 +176,7 @@ inline const CameraDeviceInfo *selectBestProV1SceneDevice(
   for (const CameraDeviceInfo &device : devices) {
     if (isProV1EyeCamera(device) || isKnownOtherGlassesEyeCamera(device) ||
         isBuiltInOrVirtualCamera(device) ||
+        (hasLiteEye && device.vid == kLiteSceneCameraVid && device.pid == kLiteSceneCameraPid) ||
         (device.vid == kProSceneCameraVid && device.pid == kProSceneCameraPid)) {
       continue;
     }
@@ -191,6 +198,7 @@ inline const CameraDeviceInfo *selectBestProV1SceneDevice(
   for (const CameraDeviceInfo &device : devices) {
     if (isProV1EyeCamera(device) || isKnownOtherGlassesEyeCamera(device) ||
         isBuiltInOrVirtualCamera(device) ||
+        (hasLiteEye && device.vid == kLiteSceneCameraVid && device.pid == kLiteSceneCameraPid) ||
         (device.vid == kProSceneCameraVid && device.pid == kProSceneCameraPid)) {
       continue;
     }
@@ -246,9 +254,12 @@ inline const CameraDeviceInfo *selectBestLiteSceneDevice(
       return &device;
     }
   }
-  for (const CameraDeviceInfo &device : devices) {
-    if (isAlternateLiteSceneCamera(device) && !isExcluded(device)) {
-      return &device;
+  const bool hasProV1Eye = selectBestProV1EyeDevice(devices) != nullptr;
+  if (!hasProV1Eye) {
+    for (const CameraDeviceInfo &device : devices) {
+      if (isAlternateLiteSceneCamera(device) && !isExcluded(device)) {
+        return &device;
+      }
     }
   }
   const bool hasLiteEye = std::any_of(devices.begin(), devices.end(),
@@ -261,6 +272,7 @@ inline const CameraDeviceInfo *selectBestLiteSceneDevice(
   for (const CameraDeviceInfo &device : devices) {
     if (isExcluded(device) || isLiteEyeCamera(device) || isProV1EyeCamera(device) ||
         isKnownOtherGlassesEyeCamera(device) || isBuiltInOrVirtualCamera(device) ||
+        (hasProV1Eye && isAlternateLiteSceneCamera(device)) ||
         (device.vid == kProSceneCameraVid && device.pid == kProSceneCameraPid)) {
       continue;
     }
@@ -281,6 +293,7 @@ inline const CameraDeviceInfo *selectBestLiteSceneDevice(
   for (const CameraDeviceInfo &device : devices) {
     if (isExcluded(device) || isLiteEyeCamera(device) || isProV1EyeCamera(device) ||
         isKnownOtherGlassesEyeCamera(device) || isBuiltInOrVirtualCamera(device) ||
+        (hasProV1Eye && isAlternateLiteSceneCamera(device)) ||
         (device.vid == kProSceneCameraVid && device.pid == kProSceneCameraPid)) {
       continue;
     }
@@ -297,7 +310,7 @@ inline const CameraDeviceInfo *selectBestLiteSceneDevice(
 inline HardwareKit autoSelectHardwareKit(const std::vector<CameraDeviceInfo> &devices,
                                         HardwareKit connectedKit, bool binocular) {
   const auto *proScene = selectBestProV1EyeDevice(devices) != nullptr
-                             ? selectBestProV1SceneDevice(devices)
+                             ? selectBestProV1SceneDevice(devices, connectedKit == HardwareKit::ProV1)
                              : nullptr;
   const bool proV1Ready = proScene != nullptr;
 

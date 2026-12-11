@@ -1475,4 +1475,310 @@ bool writeActiveMappingSnapshot(
   return true;
 }
 
+
+bool CxCy2UvQuadraticModel::predict(double cx, double cy, QPointF *prediction) const {
+  if (!valid || prediction == nullptr || !std::isfinite(cx) || !std::isfinite(cy)) {
+    return false;
+  }
+  const double cx2 = cx * cx;
+  const double cy2 = cy * cy;
+  const double u = uCoefficients[0] + uCoefficients[1] * cx + uCoefficients[2] * cy +
+                   uCoefficients[3] * cx2 + uCoefficients[4] * cy2;
+  const double v = vCoefficients[0] + vCoefficients[1] * cx + vCoefficients[2] * cy +
+                   vCoefficients[3] * cx2 + vCoefficients[4] * cy2;
+  if (!std::isfinite(u) || !std::isfinite(v)) {
+    return false;
+  }
+  *prediction = QPointF(u, v);
+  return true;
+}
+
+bool BinocularCxCy2UvModel::predictLive(bool leftDetected, double leftCx, double leftCy,
+                                        bool rightDetected, double rightCx, double rightCy,
+                                        QPointF *prediction) const {
+  if (prediction == nullptr) {
+    return false;
+  }
+  QPointF leftPt;
+  const bool leftOk = leftDetected && leftEye.predict(leftCx, leftCy, &leftPt);
+  QPointF rightPt;
+  const bool rightOk = rightDetected && rightEye.predict(rightCx, rightCy, &rightPt);
+  if (leftOk && rightOk) {
+    *prediction = QPointF(0.5 * (leftPt.x() + rightPt.x()),
+                          0.5 * (leftPt.y() + rightPt.y()));
+    return true;
+  }
+  if (leftOk) {
+    *prediction = leftPt;
+    return true;
+  }
+  if (rightOk) {
+    *prediction = rightPt;
+    return true;
+  }
+  return false;
+}
+
+namespace {
+
+bool solveCxCy2UvOlsSvd(const std::vector<CxCyCalibrationPoint> &points,
+                        std::array<double, 5> *uCoeff,
+                        std::array<double, 5> *vCoeff) {
+  if (points.size() < 5 || uCoeff == nullptr || vCoeff == nullptr) {
+    return false;
+  }
+  const int n = static_cast<int>(points.size());
+  cv::Mat design(n, 5, CV_64F);
+  cv::Mat targetU(n, 1, CV_64F);
+  cv::Mat targetV(n, 1, CV_64F);
+  for (int row = 0; row < n; ++row) {
+    const CxCyCalibrationPoint &pt = points[static_cast<std::size_t>(row)];
+    if (!std::isfinite(pt.cx) || !std::isfinite(pt.cy) ||
+        !std::isfinite(pt.u) || !std::isfinite(pt.v)) {
+      return false;
+    }
+    design.at<double>(row, 0) = 1.0;
+    design.at<double>(row, 1) = pt.cx;
+    design.at<double>(row, 2) = pt.cy;
+    design.at<double>(row, 3) = pt.cx * pt.cx;
+    design.at<double>(row, 4) = pt.cy * pt.cy;
+    targetU.at<double>(row, 0) = pt.u;
+    targetV.at<double>(row, 0) = pt.v;
+  }
+  cv::Mat solU;
+  cv::Mat solV;
+  if (!cv::solve(design, targetU, solU, cv::DECOMP_SVD) ||
+      !cv::solve(design, targetV, solV, cv::DECOMP_SVD) ||
+      solU.rows != 5 || solV.rows != 5) {
+    return false;
+  }
+  for (int i = 0; i < 5; ++i) {
+    const double a = solU.at<double>(i, 0);
+    const double b = solV.at<double>(i, 0);
+    if (!std::isfinite(a) || !std::isfinite(b)) {
+      return false;
+    }
+    (*uCoeff)[static_cast<std::size_t>(i)] = a;
+    (*vCoeff)[static_cast<std::size_t>(i)] = b;
+  }
+  return true;
+}
+
+QJsonObject cxCyEyeModelJson(const CxCy2UvQuadraticModel &eye) {
+  QJsonObject obj;
+  obj.insert(QStringLiteral("valid"), eye.valid);
+  if (!eye.failureReason.isEmpty()) {
+    obj.insert(QStringLiteral("failure_reason"), eye.failureReason);
+  }
+  obj.insert(QStringLiteral("sample_count"), eye.sampleCount);
+  obj.insert(QStringLiteral("point_count"), eye.pointCount);
+  QJsonArray uArr;
+  QJsonArray vArr;
+  for (int i = 0; i < 5; ++i) {
+    uArr.push_back(eye.uCoefficients[static_cast<std::size_t>(i)]);
+    vArr.push_back(eye.vCoefficients[static_cast<std::size_t>(i)]);
+  }
+  obj.insert(QStringLiteral("u_coefficients"), uArr);
+  obj.insert(QStringLiteral("v_coefficients"), vArr);
+  if (eye.validationReport.validationCount > 0 &&
+      std::isfinite(eye.validationReport.validationMeanErrorPx)) {
+    obj.insert(QStringLiteral("loocv_mean_error_px"),
+               eye.validationReport.validationMeanErrorPx);
+    obj.insert(QStringLiteral("loocv_p95_error_px"),
+               eye.validationReport.validationP95ErrorPx);
+  }
+  return obj;
+}
+
+} // namespace
+
+CxCy2UvQuadraticModel fitCxCy2UvQuadraticModel(
+    const std::vector<CxCyCalibrationPoint> &points,
+    const SceneCameraIntrinsics &intrinsics) {
+  CxCy2UvQuadraticModel model;
+  model.imageWidth = intrinsics.valid ? intrinsics.imageWidth : 1920;
+  model.imageHeight = intrinsics.valid ? intrinsics.imageHeight : 1080;
+
+  std::vector<CxCyCalibrationPoint> validPoints;
+  validPoints.reserve(points.size());
+  std::set<int> distinctPoints;
+  for (const CxCyCalibrationPoint &pt : points) {
+    if (std::isfinite(pt.cx) && std::isfinite(pt.cy) &&
+        std::isfinite(pt.u) && std::isfinite(pt.v)) {
+      validPoints.push_back(pt);
+      if (pt.pointIndex > 0) {
+        distinctPoints.insert(pt.pointIndex);
+      }
+    }
+  }
+  model.sampleCount = static_cast<int>(validPoints.size());
+  model.pointCount = distinctPoints.empty()
+                         ? static_cast<int>(validPoints.size())
+                         : static_cast<int>(distinctPoints.size());
+  if (validPoints.size() < 5) {
+    model.failureReason = QStringLiteral("至少需要 5 个检出的校准点，当前仅有 %1 个。")
+                              .arg(validPoints.size());
+    return model;
+  }
+  if (!distinctPoints.empty() && distinctPoints.size() < 5) {
+    model.failureReason = QStringLiteral("至少需要 5 个不同校准点，当前仅有 %1 个。")
+                              .arg(distinctPoints.size());
+    return model;
+  }
+  if (!solveCxCy2UvOlsSvd(validPoints, &model.uCoefficients, &model.vCoefficients)) {
+    model.failureReason = QStringLiteral("cxcy2uv_quadratic SVD 最小二乘求解失败。");
+    return model;
+  }
+  model.valid = true;
+  model.validationReport.valid = true;
+  model.validationReport.trainingCount = static_cast<int>(validPoints.size());
+
+  // Leave-one-point-out cross-validation (when >= 6 distinct points are available).
+  if (distinctPoints.size() >= 6) {
+    std::vector<double> loocvPx;
+    std::vector<double> loocvDeg;
+    int folds = 0;
+    for (int heldOut : distinctPoints) {
+      std::vector<CxCyCalibrationPoint> train;
+      std::vector<CxCyCalibrationPoint> val;
+      for (const CxCyCalibrationPoint &pt : validPoints) {
+        if (pt.pointIndex == heldOut) {
+          val.push_back(pt);
+        } else {
+          train.push_back(pt);
+        }
+      }
+      CxCy2UvQuadraticModel foldModel;
+      if (!solveCxCy2UvOlsSvd(train, &foldModel.uCoefficients, &foldModel.vCoefficients)) {
+        continue;
+      }
+      foldModel.valid = true;
+      ++folds;
+      for (const CxCyCalibrationPoint &pt : val) {
+        QPointF pred;
+        if (!foldModel.predict(pt.cx, pt.cy, &pred)) {
+          continue;
+        }
+        loocvPx.push_back(std::hypot(pred.x() - pt.u, pred.y() - pt.v));
+        double deg = 0.0;
+        if (intrinsics.valid &&
+            angularErrorDegrees(pred, QPointF(pt.u, pt.v), intrinsics, &deg)) {
+          loocvDeg.push_back(deg);
+        }
+      }
+    }
+    if (!loocvPx.empty()) {
+      model.validationReport.validationFoldCount = folds;
+      model.validationReport.validationCount = static_cast<int>(loocvPx.size());
+      model.validationReport.validationMeanErrorPx =
+          std::accumulate(loocvPx.begin(), loocvPx.end(), 0.0) /
+          static_cast<double>(loocvPx.size());
+      model.validationReport.validationP95ErrorPx = percentile95(loocvPx);
+      if (!loocvDeg.empty()) {
+        model.validationReport.validationMeanAngularErrorDeg =
+            std::accumulate(loocvDeg.begin(), loocvDeg.end(), 0.0) /
+            static_cast<double>(loocvDeg.size());
+        model.validationReport.validationP95AngularErrorDeg = percentile95(loocvDeg);
+      }
+    }
+  }
+  return model;
+}
+
+BinocularCxCy2UvModel fitBinocularCxCy2UvModel(
+    const std::vector<NinePointSample> &samples,
+    bool binocularMode,
+    const SceneCameraIntrinsics &intrinsics) {
+  BinocularCxCy2UvModel result;
+  std::vector<CxCyCalibrationPoint> leftPoints;
+  std::vector<CxCyCalibrationPoint> rightPoints;
+  leftPoints.reserve(samples.size());
+  rightPoints.reserve(samples.size());
+  for (const NinePointSample &s : samples) {
+    if (!finitePoint(s.targetPx)) {
+      continue;
+    }
+    const bool hasLeft = s.leftPupilValid ||
+                         (std::isfinite(s.pupilCenterPx.x()) && std::isfinite(s.pupilCenterPx.y()) &&
+                          (s.pupilCenterPx.x() != 0.0 || s.pupilCenterPx.y() != 0.0));
+    if (hasLeft) {
+      leftPoints.push_back(CxCyCalibrationPoint{
+          s.pointIndex, s.pupilCenterPx.x(), s.pupilCenterPx.y(),
+          s.targetPx.x(), s.targetPx.y()});
+    }
+    if (binocularMode && s.rightPupilValid &&
+        std::isfinite(s.rightPupilCenterPx.x()) && std::isfinite(s.rightPupilCenterPx.y())) {
+      rightPoints.push_back(CxCyCalibrationPoint{
+          s.pointIndex, s.rightPupilCenterPx.x(), s.rightPupilCenterPx.y(),
+          s.targetPx.x(), s.targetPx.y()});
+    }
+  }
+  result.leftEye = fitCxCy2UvQuadraticModel(leftPoints, intrinsics);
+  if (binocularMode) {
+    result.rightEye = fitCxCy2UvQuadraticModel(rightPoints, intrinsics);
+  }
+  return result;
+}
+
+bool writeCxCy2UvMappingJson(
+    const std::filesystem::path &directory,
+    const BinocularCxCy2UvModel &model,
+    bool binocularMode,
+    int sceneWidth,
+    int sceneHeight,
+    QString *error) {
+  if (directory.empty()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("cxcy2uv_mapping.json output directory is empty.");
+    }
+    return false;
+  }
+  std::error_code dirErr;
+  std::filesystem::create_directories(directory, dirErr);
+  if (dirErr) {
+    if (error != nullptr) {
+      *error = QStringLiteral("Unable to create directory for cxcy2uv_mapping.json: %1")
+                   .arg(QString::fromStdString(dirErr.message()));
+    }
+    return false;
+  }
+
+  QJsonObject root;
+  root.insert(QStringLiteral("schema_version"), 1);
+  root.insert(QStringLiteral("model"), QStringLiteral("cxcy2uv_quadratic"));
+  root.insert(QStringLiteral("solver"), QStringLiteral("ols_svd"));
+  root.insert(QStringLiteral("features"),
+              QJsonArray{QStringLiteral("1"), QStringLiteral("cx"), QStringLiteral("cy"),
+                         QStringLiteral("cx^2"), QStringLiteral("cy^2")});
+  root.insert(QStringLiteral("binocular_mode"), binocularMode);
+  root.insert(QStringLiteral("scene_width_px"), sceneWidth);
+  root.insert(QStringLiteral("scene_height_px"), sceneHeight);
+  root.insert(QStringLiteral("valid"), model.valid());
+  root.insert(QStringLiteral("primary_eye"), cxCyEyeModelJson(model.leftEye));
+  if (binocularMode) {
+    root.insert(QStringLiteral("left_eye"), cxCyEyeModelJson(model.leftEye));
+    root.insert(QStringLiteral("right_eye"), cxCyEyeModelJson(model.rightEye));
+  }
+
+  const QString outputPath =
+      QString::fromStdWString((directory / "cxcy2uv_mapping.json").wstring());
+  QSaveFile output(outputPath);
+  if (!output.open(QIODevice::WriteOnly)) {
+    if (error != nullptr) {
+      *error = QStringLiteral("Unable to write cxcy2uv_mapping.json: %1")
+                   .arg(output.errorString());
+    }
+    return false;
+  }
+  const QByteArray bytes = QJsonDocument(root).toJson(QJsonDocument::Indented);
+  if (output.write(bytes) != bytes.size() || !output.commit()) {
+    if (error != nullptr) {
+      *error = QStringLiteral("Unable to save cxcy2uv_mapping.json: %1")
+                   .arg(output.errorString());
+    }
+    return false;
+  }
+  return true;
+}
+
 } // namespace etcap
